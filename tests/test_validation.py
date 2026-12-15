@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 import pytest
+from conftest import CLI
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
 
@@ -632,3 +636,93 @@ def test_find_program_ignores_relative_path_entries(
     assert sessions.find_program("git") == str(real)
     monkeypatch.setenv("PATH", os.pathsep.join(["", "."]))
     assert sessions.find_program("git") is None
+
+
+def test_browser_command_is_a_normal_launch(sessions: ModuleType, tmp_path: Path) -> None:
+    executable, profile = tmp_path / "chrome", tmp_path / "profile"
+    driven = sessions.browser_command(executable, profile, 0, False, "https://shop.test/", ["--lang=de"])
+    assert driven == [
+        str(executable),
+        f"--user-data-dir={profile}",
+        "--remote-debugging-port=0",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--lang=de",
+        "--",
+        "https://shop.test/",
+    ]
+    signin = sessions.browser_command(executable, profile, None, False, "https://shop.test/login", [])
+    assert signin == [
+        str(executable),
+        f"--user-data-dir={profile}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--",
+        "https://shop.test/login",
+    ]
+
+
+def sleeper(*args: str) -> subprocess.Popen[bytes]:
+    """A process that only sleeps, with `args` on its command line. A thread
+    reaps it when it ends, as init does for a real browser."""
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", *args])
+    threading.Thread(target=process.wait, daemon=True).start()
+    return process
+
+
+def test_runs_profile_reads_the_command_line(sessions: ModuleType, tmp_path: Path) -> None:
+    profile = tmp_path / "sessions" / "shop" / "profile"
+    process = sleeper(f"--user-data-dir={profile}")
+    try:
+        assert sessions.runs_profile(process.pid, profile)
+        assert not sessions.runs_profile(process.pid, profile.parent)  # a prefix of the path
+        assert not sessions.runs_profile(process.pid, profile.parent / "profile2")
+        assert not sessions.runs_profile(os.getpid(), profile)
+    finally:
+        process.kill()
+        process.wait(10)
+    assert not sessions.runs_profile(process.pid, profile)
+
+
+@posix_only
+def test_signin_window_is_recognized_and_closed(cli: CLI, home: Path, sessions: ModuleType) -> None:
+    cli("create", "shop")
+    session = sessions.Store(home).get("shop")
+    session.profile.mkdir(parents=True, exist_ok=True)
+    lock = session.profile / "SingletonLock"
+
+    def pretend(process: subprocess.Popen[bytes], signin: bool = True) -> None:
+        """Make `process` hold the profile the way Chrome does, as if `signin` had started it."""
+        with contextlib.suppress(FileNotFoundError):
+            lock.unlink()
+        lock.symlink_to(f"{socket.gethostname()}-{process.pid}")
+        record = {"pid": process.pid, "signin": signin, "profile": str(session.profile)}
+        sessions.write_json(session.runtime_path, record)
+
+    stranger = sleeper()  # the recorded pid now belongs to another program
+    try:
+        pretend(stranger)
+        assert cli("status", "shop")["status"] == "busy"
+        assert "did not start" in cli.fails("stop", "shop")
+        assert sessions.pid_alive(stranger.pid), "a program that only reused the pid was signalled"
+    finally:
+        stranger.kill()
+        stranger.wait(10)
+
+    window = sleeper(f"--user-data-dir={session.profile}")
+    try:
+        pretend(window, signin=False)
+        assert cli("status", "shop")["status"] == "busy"  # a browser that signin did not start
+        pretend(window)
+        status = cli("status", "shop")
+        assert (status["status"], status["pid"]) == ("signing-in", window.pid)
+        assert "no driver can attach" in status["note"]
+        assert [entry["status"] for entry in cli("list")["sessions"]] == ["signing-in"]
+        assert [entry["session"] for entry in cli("status")["running"]] == ["shop"]
+        assert "is running" in cli.fails("remove", "shop", "--yes")  # kept while signing in
+        assert cli("stop", "--all")["results"] == [{"session": "shop", "stopped": True, "method": "terminate"}]
+        window.wait(10)
+        assert cli("status", "shop")["status"] == "stopped"
+        assert not session.runtime_path.exists()
+    finally:
+        window.kill()

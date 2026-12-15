@@ -23,11 +23,18 @@ Start with `sessions.py doctor` and `sessions.py status <name>`. A failed start 
 - **Sessions from version 0.1.** Version 0.1 kept every session in one per-user folder: `~/.local/share/playwright-sessions` on Linux, `~/Library/Application Support/playwright-sessions` on macOS and `%LOCALAPPDATA%\playwright-sessions` on Windows. `doctor` lists them. To keep them, review them with `sessions.py --home <that folder> trust` and confirm with `trust --yes`. Then use the folder from every project by setting `PLAYWRIGHT_SESSIONS_HOME` to it. Or move a stopped session's folder into a project's `tmp/playwright-sessions/sessions/` and run `trust` there. On macOS and Windows the old folder's `state` subfolder holds the record of the session folders you made, so when cleaning up, delete only its `sessions` folder.
 - **Sessions from version 0.2.** Version 0.2 kept a project's sessions in `.playwright-sessions/` at the project's root. `doctor` lists them. To keep them, stop their browsers (`sessions.py --home <project>/.playwright-sessions stop --all`). Then move that folder to `tmp/playwright-sessions`, or its session folders into `tmp/playwright-sessions/sessions/` if that folder exists, and run `trust`, because the folder moved.
 
+## Signing in
+
+- **Google: "Couldn't sign you in. This browser or app may not be secure."** Google, and other sign-in pages, refuse a browser that automation controls. This happens when the person signs in while a driver is attached, or when a driver clicks "Sign in with Google". Run `signin <name> <url>`, which opens the session with no DevTools port, let the person sign in there, then `open` the session again.
+- **`signin` says no display is available.** Signing in needs a visible window. Run it in a desktop session.
+- **`open` says the sign-in window did not close.** A dialog may be open in it. Ask the person to close the window, or run `stop <name> --force`.
+- **`status` says `busy` instead of `signing-in`.** The window was not started by `signin`, or its process changed. Ask the person to close it.
+
 ## Signed out unexpectedly
 
 - **The profile was opened by Playwright's own launcher** (`launchPersistentContext`, the MCP with `--user-data-dir`, `playwright-cli open --profile`). That launcher stores cookies with different encryption, and the real sign-ins become unreadable. The person signs in again. From then on, always attach (rule 9).
 - **Linux without the desktop keyring.** When Chrome cannot reach GNOME Keyring or KWallet (over SSH, in a bare TTY, from a service), it cannot decrypt cookies saved with the keyring. Run the session from the desktop session, which has `DBUS_SESSION_BUS_ADDRESS` set.
-- **The site ended the session**: expiry, a new device or IP, a password change, or a login copied to another browser. Sign in again in the session window.
+- **The site ended the session**: expiry, a new device or IP, a password change, or a login copied to another browser. The person signs in again: `signin <name> <url>`.
 
 ## Attaching
 
@@ -43,7 +50,7 @@ Start with `sessions.py doctor` and `sessions.py status <name>`. A failed start 
 - **A menu draws its frame before its entries.** Wait for the entry itself before counting or clicking.
 - **A "Leave site?" (`beforeunload`) dialog blocks navigation.** Accept it (`page.once("dialog", lambda d: d.accept())` before `goto`, or the driver's dialog command).
 - **"Open xdg-open?" or "Open app?" blocks every click.** A site is opening its desktop app (`tiktok://`, `zoommtg://`). Press Cancel. To allow it permanently for one site, stop the session and add the origin and scheme under `protocol_handler.allowed_origin_protocol_pairs` in `profile/Default/Preferences`. Chrome rewrites that file on exit, so edit it only while the session is stopped.
-- **Sites that detect automation.** Headless Chrome reports `navigator.webdriver = true`, and some sites notice any attached DevTools client. Do sign-ins and challenges headed, by the person.
+- **Sites that detect automation.** Headless Chrome reports `navigator.webdriver = true`, and some sites notice any attached DevTools client. Sign-ins and challenges are for the person, in a `signin` window.
 
 ## Platform notes
 

@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here. The project follows [Semantic Versioning](https://semver.org/).
 
+## 0.4.0 - 2026-12-15
+
+- New `signin <name> [url]` opens a session in an ordinary Chrome window without a DevTools port, for the person to sign in. No driver can attach to it and no program can read what they type, and sign-in pages that refuse a browser under automation, such as Google's ("This browser or app may not be secure"), see an ordinary browser. `open` then closes the window and reopens the session for driving. `status` and `list` show such a session as `signing-in`. `stop` closes the window only after checking that the recorded process still holds the profile and has it on its command line.
+- Agents are told never to drive a sign-in page, and to let the person sign in through `signin`.
+- Chrome starts with the same switches as a person's own launch script: `--disable-search-engine-choice-screen` is gone.
+
 ## 0.3.0 - 2026-12-15
 
 - Sessions are kept in the project's own `tmp/` folder, in `tmp/playwright-sessions/`, where many projects keep local files, instead of `.playwright-sessions/`. The folder's own `.gitignore` keeps it out of git even where the project does not ignore `tmp/`. `doctor` lists sessions left in `.playwright-sessions/` and explains how to move them.

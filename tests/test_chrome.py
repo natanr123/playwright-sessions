@@ -17,7 +17,7 @@ from types import ModuleType
 from typing import Any
 
 import pytest
-from conftest import CLI
+from conftest import CLI, SCRIPT
 
 pytestmark = pytest.mark.chrome
 
@@ -230,3 +230,80 @@ def test_playwright_attaches_and_loads_exported_state(cli: CLI, site: str, tmp_p
         browser.close()
 
     assert cli("status", "pw")["status"] == "running", "closing a CDP connection must not stop the session"
+
+
+SIGNIN = """\
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("pws_sessions", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+session = module.Store(Path(sys.argv[2])).get(sys.argv[3])
+print(module.launch_signin(session, "about:blank", [], 60, headless=True))
+"""
+
+
+def test_signin_window_has_no_devtools_port(cli: CLI, home: Path, sessions: ModuleType) -> None:
+    cli("create", "signer", "--headless")
+    # `signin` needs a display, so start its browser headless through the helper's own function, in
+    # a process that exits as the command does: the browser must not be a child of this test.
+    command = [sys.executable, "-B", "-c", SIGNIN, str(SCRIPT), str(home), "signer"]
+    started = subprocess.run(command, capture_output=True, text=True, timeout=120)
+    assert started.returncode == 0, started.stderr
+    pid = int(started.stdout)
+    profile = home / "sessions" / "signer" / "profile"
+    status = cli("status", "signer")
+    assert (status["status"], status["pid"]) == ("signing-in", pid)
+    assert "endpoint" not in status
+    assert not (profile / "DevToolsActivePort").exists()
+    assert sessions.runs_profile(pid, profile)
+    if sys.platform.startswith("linux"):
+        assert b"--remote-debugging" not in Path(f"/proc/{pid}/cmdline").read_bytes()
+    assert "Wait until they are done" in cli.fails("export-state", "signer")
+    if os.name == "nt":
+        # Headless Chrome has no window to take a close request, so only a kill ends it here.
+        assert cli("stop", "signer", "--force", "--timeout", "2")["results"][0]["method"] == "kill"
+        return
+    opened = cli("open", "signer")
+    assert (opened["status"], opened["closed_signin_window"]) == ("running", True)
+    assert not sessions.runs_profile(pid, profile)
+
+
+STAND_IN = """#!{python}
+import json, os, socket, sys, time
+from pathlib import Path
+profile = Path(next(arg.split("=", 1)[1] for arg in sys.argv if arg.startswith("--user-data-dir=")))
+(profile / "SingletonLock").unlink(missing_ok=True)
+(profile / "SingletonLock").symlink_to(f"{{socket.gethostname()}}-{{os.getpid()}}")
+(profile / "argv.json").write_text(json.dumps(sys.argv[1:]))
+time.sleep(60)
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the stand-in takes Chrome's profile lock as on Linux and macOS")
+def test_signin_restarts_a_running_session_without_a_port(
+    cli: CLI, home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cli("create", "shop", "--headless")
+    assert cli("open", "shop")["status"] == "running"
+    # A visible window would open on the developer's desktop, so a stand-in plays the browser:
+    # it holds the profile as Chrome does and records the switches it was given.
+    stand_in = tmp_path / "browser"
+    stand_in.write_text(STAND_IN.format(python=sys.executable))
+    stand_in.chmod(0o755)
+    cli("set", "shop", "--browser-path", str(stand_in))
+    if sys.platform.startswith("linux"):
+        monkeypatch.delenv("DISPLAY", raising=False)
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+        assert "no display" in cli.fails("signin", "shop")
+        assert cli("status", "shop")["status"] == "running", "a refused signin stopped the session"
+        monkeypatch.setenv("DISPLAY", ":99")
+    out = cli("signin", "shop", "https://shop.test/login")
+    assert (out["status"], out["reused"]) == ("signing-in", False)
+    assert any("stopped the running browser" in warning for warning in out["warnings"])
+    switches = json.loads((home / "sessions" / "shop" / "profile" / "argv.json").read_text())
+    assert not any(switch.startswith("--remote-debugging") for switch in switches)
+    assert switches[-2:] == ["--", "https://shop.test/login"]
+    assert cli("signin", "shop")["reused"] is True
+    assert cli("stop", "shop")["results"] == [{"session": "shop", "stopped": True, "method": "terminate"}]
+    assert cli("status", "shop")["status"] == "stopped"

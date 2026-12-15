@@ -41,7 +41,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 SCHEMA = 1
 LOOPBACK = "127.0.0.1"
 IS_WINDOWS = os.name == "nt"
@@ -460,6 +460,31 @@ def pid_alive(pid: int) -> bool:
     except PermissionError:
         return True
     return True
+
+
+def runs_profile(pid: int, profile: Path) -> bool:
+    """Whether process `pid` runs with --user-data-dir=<profile>, read from its
+    command line. False when that cannot be read."""
+    try:
+        if IS_WINDOWS:
+            system = Path(os.environ.get("SYSTEMROOT") or r"C:\Windows") / "System32"
+            query = (
+                "[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
+                f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine"
+            )
+            command = [str(system / "WindowsPowerShell" / "v1.0" / "powershell.exe"), "-NoProfile", "-Command", query]
+            raw = subprocess.run(command, capture_output=True, timeout=60, check=False).stdout
+        elif sys.platform.startswith("linux"):
+            # Chrome rewrites its process title, which may join the arguments with spaces.
+            raw = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ")
+        else:
+            raw = subprocess.run(
+                ["/bin/ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, timeout=30, check=False
+            ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    text = raw.decode("utf-8", errors="replace")
+    return re.search(re.escape(f"--user-data-dir={profile}") + r'"?(\s|$)', text) is not None
 
 
 def port_open(port: int, timeout: float = 0.5) -> bool:
@@ -1334,9 +1359,29 @@ class Session:
             return owner[1]
         return None
 
+    def signin_pid(self) -> int | None:
+        """The pid of the browser `signin` started, while it still holds this
+        profile. The pid comes from a file, so it must also hold the profile
+        lock (POSIX) and carry this profile on its command line before anyone
+        sends it a signal: a pid can belong to another program by now."""
+        try:
+            runtime = read_json(self.runtime_path)
+        except UserError:
+            return None
+        if not (isinstance(runtime, dict) and runtime.get("signin") is True):
+            return None
+        pid, profile = runtime.get("pid"), runtime.get("profile")
+        if not (isinstance(pid, int) and isinstance(profile, str) and self.profile_in_use()):
+            return None
+        if not IS_WINDOWS and self.lock_owner() != (socket.gethostname(), pid):
+            return None
+        return pid if runs_profile(pid, Path(profile)) else None
+
     def state(self) -> str:
         if self.endpoint():
             return "running"
+        if self.signin_pid() is not None:
+            return "signing-in"
         return "busy" if self.profile_in_use() else "stopped"
 
     def tabs(self, endpoint: Endpoint) -> list[dict[str, Any]]:
@@ -1349,7 +1394,12 @@ class Session:
 
     def summary(self, endpoint: Endpoint | None = None, with_tabs: bool = False) -> dict[str, Any]:
         meta = self.meta
-        state = "running" if endpoint else ("busy" if self.profile_in_use() else "stopped")
+        if endpoint:
+            state = "running"
+        elif self.signin_pid() is not None:
+            state = "signing-in"
+        else:
+            state = "busy" if self.profile_in_use() else "stopped"
         out: dict[str, Any] = {"session": self.name, "status": state}
         if endpoint:
             runtime = read_json(self.runtime_path) or {}
@@ -1361,6 +1411,8 @@ class Session:
                 out["pinned_port" if key == "port" else key] = meta[key]
         if endpoint and with_tabs:
             out["tabs"] = self.tabs(endpoint)
+        if state == "signing-in":
+            out["note"] = SIGNIN_NOTE
         if state == "busy":
             out["note"] = (
                 "the profile is open in a browser without a DevTools endpoint (started by hand, or still shutting down)"
@@ -1379,7 +1431,22 @@ def session_holding_port(store: Store, port: int) -> Session | None:
 # --------------------------------------------------------------------------- launching and stopping
 
 
-def launch(session: Session, port: int, headless: bool, url: str, extra: list[str], timeout: float) -> Endpoint:
+def browser_command(
+    executable: Path, profile: Path, port: int | None, headless: bool, url: str, extra: list[str]
+) -> list[str]:
+    """Chrome's command line: the switches of a person's own launch script, plus
+    the DevTools port. A sign-in window (port None) gets no port at all."""
+    args = [str(executable), f"--user-data-dir={profile}"]
+    if port is not None:
+        args.append(f"--remote-debugging-port={port}")
+    args += ["--no-first-run", "--no-default-browser-check", *extra]
+    if headless:
+        args.append("--headless=new")
+    return [*args, "--", url]
+
+
+def prepare_launch(session: Session, headless: bool, extra: list[str]) -> tuple[str, Path]:
+    """The checks before any start of a session's browser. Returns (channel, executable)."""
     meta = session.meta
     channel, executable = find_browser(meta.get("channel"), meta.get("browser_path"))
     problem = display_problem(headless)
@@ -1395,18 +1462,10 @@ def launch(session: Session, port: int, headless: bool, url: str, extra: list[st
     for stale in (session.profile / "DevToolsActivePort", session.runtime_path):
         with contextlib.suppress(FileNotFoundError):
             stale.unlink()  # left by an earlier launch; no browser holds this profile now
-    args = [
-        str(executable),
-        f"--user-data-dir={session.profile}",
-        f"--remote-debugging-port={port}",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-search-engine-choice-screen",
-        *extra,
-    ]
-    if headless:
-        args.append("--headless=new")
-    args += ["--", url]
+    return channel, executable
+
+
+def start_browser(session: Session, args: list[str]) -> subprocess.Popen[bytes]:
     log = os.fdopen(os.open(str(session.log_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb")
     try:
         options: dict[str, Any] = {
@@ -1420,9 +1479,15 @@ def launch(session: Session, port: int, headless: bool, url: str, extra: list[st
             options["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
         else:
             options["start_new_session"] = True  # outlive this command and the agent's shell
-        process = subprocess.Popen(args, **options)
+        return subprocess.Popen(args, **options)
     finally:
         log.close()
+
+
+def launch(session: Session, port: int, headless: bool, url: str, extra: list[str], timeout: float) -> Endpoint:
+    meta = session.meta
+    channel, executable = prepare_launch(session, headless, extra)
+    process = start_browser(session, browser_command(executable, session.profile, port, headless, url, extra))
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         endpoint = session.endpoint()
@@ -1451,6 +1516,76 @@ def launch(session: Session, port: int, headless: bool, url: str, extra: list[st
     raise UserError(f"the browser did not open its DevTools endpoint within {timeout:.0f}s. See {session.log_path}")
 
 
+#: What `signin` and `status` say about a sign-in window.
+SIGNIN_NOTE = (
+    "open for the person to sign in, in a window without a DevTools port, so no driver can attach. "
+    "When they are done, `open` closes this window and reopens the session for driving"
+)
+NO_SIGNIN_DISPLAY = (
+    "signing in needs a browser window, and no display is available here. Run signin in a desktop session"
+)
+
+
+def launch_signin(session: Session, url: str, extra: list[str], timeout: float, headless: bool = False) -> int:
+    """Start the session's browser for the person to sign in: an ordinary window
+    with no DevTools port, so no driver can attach and no program can read what
+    they type. Sign-in pages that refuse a browser under automation accept it.
+    Returns the browser's pid. `headless` is for tests only."""
+    if not headless and display_problem(False):
+        raise UserError(NO_SIGNIN_DISPLAY)
+    meta = session.meta
+    channel, executable = prepare_launch(session, headless, extra)
+    process = start_browser(session, browser_command(executable, session.profile, None, headless, url, extra))
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if session.profile_in_use():
+            # The process that holds the profile lock; on Windows, the chrome.exe started here.
+            owner = None if IS_WINDOWS else session.lock_owner()
+            pid = owner[1] if owner else process.pid
+            write_json(
+                session.runtime_path,
+                {
+                    "pid": pid,
+                    "signin": True,
+                    "profile": str(session.profile),
+                    "headless": headless,
+                    "started": now_iso(),
+                    "channel": channel,
+                    "executable": str(executable),
+                },
+            )
+            meta.update({"channel": channel, "last_opened": now_iso()})
+            session.save()
+            return pid
+        if process.poll() is not None:
+            raise UserError(
+                f"the browser exited during startup (code {process.returncode}). "
+                f"Last lines of {session.log_path}:\n{log_tail(session.log_path)}"
+            )
+        time.sleep(0.2)
+    raise UserError(f"the browser did not start within {timeout:.0f}s. See {session.log_path}")
+
+
+def close_signin(session: Session, pid: int, timeout: float, force: bool) -> dict[str, Any]:
+    """Close a sign-in window the way the desktop does (SIGTERM, or a close
+    request on Windows). Chrome saves the new sign-in on its way out."""
+    method = "terminate"
+    terminate(pid, hard=False)
+    if not wait_stopped(session, timeout):
+        if not force:
+            raise UserError(
+                f"the sign-in window of {session.name} (pid {pid}) did not close. "
+                "Ask the person to close it, or run `stop` with --force"
+            )
+        method = "kill"
+        terminate(pid, hard=True)
+        if not wait_stopped(session, 10):
+            raise UserError(f"{session.name} (pid {pid}) is still running")
+    with contextlib.suppress(FileNotFoundError):
+        session.runtime_path.unlink()
+    return {"session": session.name, "stopped": True, "method": method}
+
+
 def log_tail(path: Path, lines: int = 12) -> str:
     try:
         text = path.read_bytes()[-4000:].decode("utf-8", errors="replace")
@@ -1462,6 +1597,9 @@ def log_tail(path: Path, lines: int = 12) -> str:
 def stop(session: Session, timeout: float, force: bool) -> dict[str, Any]:
     endpoint = session.endpoint()
     if endpoint is None:
+        signin = session.signin_pid()
+        if signin is not None:
+            return close_signin(session, signin, timeout, force)
         if session.profile_in_use():
             raise UserError(
                 f"{session.name} is open in a browser that playwright-sessions did not start "
@@ -1574,6 +1712,11 @@ def cookie_overview(cookies: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def running_endpoint(session: Session) -> Endpoint:
     endpoint = session.endpoint()
     if endpoint is None:
+        if session.signin_pid() is not None:
+            raise UserError(
+                f"{session.name} is open for the person to sign in. Wait until they are done, "
+                f"then run `open {session.name}`"
+            )
         raise UserError(f"{session.name} is not running. Start it first with `open {session.name}`")
     return endpoint
 
@@ -1701,7 +1844,10 @@ def cmd_open(args: argparse.Namespace) -> None:
             out = session.summary(endpoint, with_tabs=True)
             out["reused"] = True
         else:
-            if session.profile_in_use():
+            signin = session.signin_pid()
+            if signin is not None:
+                close_signin(session, signin, args.timeout, force=False)
+            elif session.profile_in_use():
                 raise UserError(
                     f"{session.name}'s profile is open in another browser process without a "
                     "DevTools endpoint. Close that window, then open the session again"
@@ -1725,11 +1871,50 @@ def cmd_open(args: argparse.Namespace) -> None:
             endpoint = launch(session, port, headless, args.url, extra, args.timeout)
             out = session.summary(endpoint, with_tabs=True)
             out["reused"] = False
+            if signin is not None:
+                out["closed_signin_window"] = True
         out["verify"] = (
             f"confirm on the page that the signed-in identity is {meta['account']!r} before acting"
             if meta.get("account")
-            else "no account recorded: read on the page who is signed in (or let the person sign in), "
-            f"then record it with `set {session.name} --account ...`"
+            else "no account recorded: read on the page who is signed in, then record it with "
+            f"`set {session.name} --account ...`. If it is signed out, run `signin {session.name} <url>` "
+            "and let the person sign in there"
+        )
+        if warnings:
+            out["warnings"] = warnings
+    emit(out)
+
+
+def cmd_signin(args: argparse.Namespace) -> None:
+    store = store_of(args)
+    with store.locked():
+        session = store.get(args.name)
+        extra = list(session.meta.get("chrome_args") or [])
+        warnings = check_flags(extra) + session.harden() + store.notes
+        if display_problem(False):
+            raise UserError(NO_SIGNIN_DISPLAY)
+        reused = False
+        if session.endpoint():
+            stop(session, timeout=20, force=False)
+            warnings.append(
+                "stopped the running browser so it reopens without a DevTools port; attached drivers were disconnected"
+            )
+        elif session.signin_pid() is not None:
+            reused = True
+        elif session.profile_in_use():
+            raise UserError(
+                f"{session.name}'s profile is open in another browser process without a "
+                "DevTools endpoint. Close that window, then run signin again"
+            )
+        if not reused:
+            warnings += browser_warnings(find_browser(session.meta.get("channel"), session.meta.get("browser_path"))[1])
+            launch_signin(session, args.url, extra, args.timeout)
+        out = session.summary()
+        out["reused"] = reused
+        out["next"] = (
+            "Tell the person to sign in in the window that opened, and to tell you when they are done. Leave the "
+            f"window alone. Then run `open {session.name}`: it closes the window and reopens the session, "
+            "signed in, for driving"
         )
         if warnings:
             out["warnings"] = warnings
@@ -1741,7 +1926,7 @@ def cmd_status(args: argparse.Namespace) -> None:
         session = store_of(args).get(args.name)
         out = session.summary(session.endpoint(), with_tabs=True)
         runtime = read_json(session.runtime_path) or {}
-        if out["status"] == "running" and runtime.get("pid"):
+        if out["status"] in ("running", "signing-in") and runtime.get("pid"):
             out["pid"] = runtime["pid"]
         emit(out)
         return
@@ -1754,6 +1939,8 @@ def cmd_status(args: argparse.Namespace) -> None:
         endpoint = session.endpoint()
         if endpoint:
             running.append(session.summary(endpoint, with_tabs=True))
+        elif session.signin_pid() is not None:
+            running.append(session.summary())
     emit({"home": str(store.root), "running": running})
 
 
@@ -1762,7 +1949,10 @@ def cmd_stop(args: argparse.Namespace) -> None:
     if bool(args.name) == bool(args.all):
         raise UserError("name one session, or pass --all")
     with store.locked():
-        sessions = [store.get(args.name)] if args.name else [s for s in store.all() if s.endpoint()]
+        if args.name:
+            sessions = [store.get(args.name)]
+        else:
+            sessions = [s for s in store.all() if s.endpoint() or s.signin_pid() is not None]
         emit({"results": [stop(session, args.timeout, args.force) for session in sessions]})
 
 
@@ -2274,7 +2464,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     add("list", cmd_list, "list sessions and whether each is running")
 
-    command = add("create", cmd_create, "create a session (an empty profile); sign in after opening it")
+    command = add("create", cmd_create, "create a session (an empty profile); the person signs in with `signin`")
     command.add_argument("name", type=session_name)
     command.add_argument("--purpose", help="what the session is for, e.g. 'GitHub work account'")
     command.add_argument("--account", help="the identity to verify on the page, e.g. 'github.com: @octocat'")
@@ -2292,12 +2482,24 @@ def build_parser() -> argparse.ArgumentParser:
     headless(command)
     chrome_args(command)
 
+    command = add(
+        "signin",
+        cmd_signin,
+        "open a session in an ordinary window with no DevTools port, for the person to sign in; "
+        "`open` then closes it and reopens the session for driving",
+    )
+    command.add_argument("name", type=session_name)
+    command.add_argument("url", nargs="?", default="about:blank", type=http_url, help="sign-in page to open")
+    command.add_argument("--timeout", type=float, default=30.0, help="seconds to wait for the browser")
+
     command = add("status", cmd_status, "show one session in detail, or every running session")
     command.add_argument("name", nargs="?", type=session_name)
 
     command = add("stop", cmd_stop, "close a session's browser gracefully (only browsers of this session folder)")
     command.add_argument("name", nargs="?", type=session_name)
-    command.add_argument("--all", action="store_true", help="stop every running session of this session folder")
+    command.add_argument(
+        "--all", action="store_true", help="stop every running session and sign-in window of this session folder"
+    )
     command.add_argument("--force", action="store_true", help="kill the browser if it ignores the close request")
     command.add_argument("--timeout", type=float, default=20.0, help="seconds to wait for a clean exit")
 

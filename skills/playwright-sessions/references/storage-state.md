@@ -34,7 +34,7 @@ sessions.py export-state shop-admin --origin https://staging.shop.test --out pla
 - Partitioned (CHIPS) cookies are skipped and counted in `skipped_partitioned_cookies`.
 - IndexedDB and sessionStorage are not saved. If the app keeps its login there, attach to the session, or save from a script with Playwright: `context.storage_state(path=…, indexed_db=True)`.
 - A path inside a git repository must be ignored and untracked, for example with `playwright/.auth/` in `.gitignore`. Otherwise the helper refuses to write. Files are written atomically and owner-only.
-- Watch `first_cookie_expiry` in the result. When tests start failing with sign-in pages, open the session, let the person sign in if needed, and export again.
+- Watch `first_cookie_expiry` in the result. When tests start failing with sign-in pages, open the session. If it is signed out, the person signs in through `signin`; then `open` it and export again.
 
 ## Playwright Test
 

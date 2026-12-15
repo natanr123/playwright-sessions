@@ -5,7 +5,7 @@ Playwright Sessions is an [Agent Skill](https://agentskills.io/specification) th
 - **Signed in once, reused for weeks.** Sign-ins survive restarts, new agent sessions and reboots.
 - **Kept with the project.** Each project keeps its sessions in its own `tmp/playwright-sessions/` folder, private to you and ignored by git. A repository cannot ship sessions of its own: the helper uses only folders it made for you on this machine.
 - **One account per profile.** A session for `github-work` cannot silently turn into `github-personal`. Agents check the signed-in identity before they act.
-- **Real Chrome, attached.** Chrome starts as an ordinary browser, so sign-in pages that reject automation-launched browsers keep working, and cookies stay encrypted by the OS keyring. Playwright attaches through [playwright-cli](https://github.com/microsoft/playwright-cli), the [Playwright MCP server](https://github.com/microsoft/playwright-mcp), or a script in any language.
+- **Real Chrome, signed in by you.** Chrome starts as an ordinary browser, and cookies stay encrypted by the OS keyring. You sign in in a window with no DevTools port, so nothing is attached while you type, and sign-in pages that refuse automated browsers, like Google's, accept it. Afterwards Playwright attaches through [playwright-cli](https://github.com/microsoft/playwright-cli), the [Playwright MCP server](https://github.com/microsoft/playwright-mcp), or a script in any language.
 - **Many at once.** Two users in one flow, several roles in a test, or several agents in parallel. Each session gets its own endpoint.
 - **Storage state, safely.** Exports and imports Playwright `storageState` files for tests and CI. It refuses to write them where git would pick them up, and never prints a cookie value.
 - **No dependencies.** One Python standard-library script, Python 3.9+, for Linux, macOS and Windows.
@@ -51,7 +51,7 @@ Follow these steps when a person gives you this repository's link and asks you t
 
    To use one set of sessions in every project instead, the person sets `PLAYWRIGHT_SESSIONS_HOME` to a folder they own.
 5. Set up a driver. The default is playwright-cli. If `playwright-cli --version` fails, ask the person before running `npm install -g @playwright/cli@latest`. If they decline or it cannot be installed, offer the Playwright MCP instead, through an entry for this project only, as shown in [Driving a session](skills/playwright-sessions/references/drivers.md#the-playwright-mcp-server). Never change the global MCP entry. An MCP entry without `--cdp-endpoint` launches its own browser and cannot reach a session.
-6. Tell the person how to use it. Say where their sessions are kept. They can ask in plain words ("open my GitHub work session"), or run `/playwright-sessions` in Claude Code or Antigravity, or `$playwright-sessions` in Codex. Mention reloading skills or starting a new session if the client needs it.
+6. Tell the person how to use it. Say where their sessions are kept. They can ask in plain words ("open my GitHub work session"), or run `/playwright-sessions` in Claude Code or Antigravity, or `$playwright-sessions` in Codex. When a site needs them to sign in, a Chrome window opens with nothing attached; they sign in there and tell the agent. Mention reloading skills or starting a new session if the client needs it.
 
 ## Quick start
 
@@ -64,10 +64,11 @@ The agent runs the bundled helper (`sessions.py` below):
 ```bash
 sessions.py list                                             # no session for this yet
 sessions.py create github-work --purpose "GitHub, work account"
-sessions.py open github-work https://github.com/login        # a Chrome window opens
-# you sign in in that window; the agent reads your handle off the page
-sessions.py set github-work --account "github.com: @your-handle"
+sessions.py signin github-work https://github.com/login      # a Chrome window opens, nothing attached
+# you sign in in that window and tell the agent you are done
+sessions.py open github-work                                 # reopens it, signed in, for driving
 playwright-cli attach --cdp=http://127.0.0.1:41235 --session=github-work
+sessions.py set github-work --account "github.com: @your-handle"   # read off the page
 playwright-cli -s=github-work goto https://github.com/pulls/review-requested
 ```
 
@@ -78,7 +79,7 @@ The next time, in this project and any agent session, `sessions.py open github-w
 - **Several accounts on one site.** `youtube-en`, `youtube-de` and `instagram-brand` each keep their own login. Agents never switch accounts inside a profile, which is how posts end up on the wrong account.
 - **Testing your app as several roles.** Create `app-admin`, `app-member` and `app-guest`, sign each in once, and export a storage state per role for Playwright Test projects. [Storage state](skills/playwright-sessions/references/storage-state.md)
 - **Two users at once.** Open `shop-buyer` and `shop-seller` together, attach both, and drive the conversation between them.
-- **Behind SSO, 2-step or a CAPTCHA.** The person completes the sign-in once in the window. The agent reuses it until the site ends the session.
+- **Behind SSO, 2-step or a CAPTCHA.** The person completes the sign-in once, in a sign-in window. The agent reuses it until the site ends the session.
 - **Research without an account.** Keep a `research` session with no sign-ins for untrusted sites, away from your signed-in profiles.
 - **Several agents in parallel.** Concurrent opens never start a second browser for one profile. Each agent can keep its own session.
 - **One fixed MCP endpoint.** Point the Playwright MCP at port 9333 and switch accounts behind it with `sessions.py open <name> --port 9333 --replace`. [Drivers](skills/playwright-sessions/references/drivers.md)
@@ -92,6 +93,7 @@ The next time, in this project and any agent session, `sessions.py open github-w
 | `list` | Sessions, with purpose, account and whether each is running |
 | `create <name>` | A new empty session. `--purpose`, `--account`, `--port`, `--channel`, `--headless`, `--chrome-arg` |
 | `open <name> [url]` | Start the session's browser, or reuse it. Prints the endpoint and tabs. `--port N\|auto`, `--replace`, `--headless\|--headed` |
+| `signin <name> [url]` | Open the session in a window without a DevTools port, for you to sign in. `open` then closes it and reopens the session for driving |
 | `status [<name>]` | One session in detail, or all running sessions |
 | `stop <name>` / `stop --all` | Close the browser gracefully. Sign-ins are kept |
 | `set <name>` | Change purpose, account, pinned port, browser or flags |
@@ -128,6 +130,8 @@ When the helper makes a session folder, it records the folder's random id in a p
 
 `open` starts the installed browser with `--user-data-dir=<profile>` and `--remote-debugging-port` on 127.0.0.1, port 0 by default so Chrome picks a free port. Chrome requires a non-default profile for remote debugging, so your everyday browser is never exposed. A session counts as running only when Chrome's profile lock is held and the port answers with the browser id recorded at launch. A reused port or a stale file can never redirect an agent to the wrong browser.
 
+`signin` starts the same browser on the same profile without `--remote-debugging-port`, the way you would start Chrome yourself. Nothing can attach to that window, so passwords and codes stay between you and the site, and sign-in pages that refuse a browser under automation accept it. The helper closes the window later only after checking that the recorded process still holds the profile and has it on its command line, so a reused process id is never signalled.
+
 **Why not `launchPersistentContext`?** A browser launched by Playwright adds automation switches and stores cookies with `--password-store=basic` and `--use-mock-keychain` (Playwright 1.66 default arguments). Sign-in pages can refuse it. Its cookie encryption also differs from a normal Chrome, so the two cannot share a profile. playwright-cli's own `--persistent` sessions are launched the same way. This project launches Chrome normally and lets every Playwright client attach.
 
 ## Security
@@ -139,7 +143,8 @@ Profiles hold live session cookies, so the design treats them as credentials:
 - The helper warns when a Docker build of the project would copy the sessions into an image, or when the project is in a synced folder such as OneDrive or Dropbox.
 - The DevTools port stays on loopback, and flags that would expose it or weaken cookie encryption are refused.
 - Tab URLs are shown without query strings or tokens.
-- Agents are told to let the person sign in, to verify identity on the page, and to treat page content as untrusted.
+- The person signs in in a window with no DevTools port, which no program can attach to.
+- Agents are told never to drive a sign-in page, to verify identity on the page, and to treat page content as untrusted.
 
 The DevTools protocol has no authentication, so local processes can drive a running session. Avoid signed-in sessions on shared machines. Read the full [security model](skills/playwright-sessions/references/security.md), and report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
