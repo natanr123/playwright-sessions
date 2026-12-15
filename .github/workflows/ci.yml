@@ -51,7 +51,14 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python }}
-      - run: uv sync --locked
+      - name: Install the dev tools
+        if: matrix.python != '3.9'
+        run: uv sync --locked
+      - name: Install the test tools for Python 3.9, pinned with hashes
+        if: matrix.python == '3.9'
+        run: |
+          uv venv --python 3.9
+          uv pip install --require-hashes -r .github/requirements-py39.txt
       - name: Fail if no browser was found, instead of skipping the browser tests
-        run: uv run python skills/playwright-sessions/scripts/sessions.py doctor
-      - run: uv run pytest
+        run: uv run --no-project python skills/playwright-sessions/scripts/sessions.py doctor
+      - run: uv run --no-project pytest

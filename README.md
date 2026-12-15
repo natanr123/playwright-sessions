@@ -155,7 +155,7 @@ uv run pytest                # unit tests, plus real headless Chrome tests when 
 uv run ruff check && uv run ruff format --check && uv run mypy
 ```
 
-Set `PWS_SKIP_CHROME=1` to skip the browser tests.
+The dev tools need Python 3.10 or newer. To test the script on Python 3.9, as CI does, install the pinned tools in a separate environment: `uv venv --python 3.9`, then `uv pip install --require-hashes -r .github/requirements-py39.txt` and `uv run --no-project pytest`. Set `PWS_SKIP_CHROME=1` to skip the browser tests.
 
 ## License
 

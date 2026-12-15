@@ -1,12 +1,14 @@
 # Development tooling only. The skill itself is the standard-library script in
-# skills/playwright-sessions/scripts/sessions.py and needs no installation.
+# skills/playwright-sessions/scripts/sessions.py and needs no installation. It
+# runs on Python 3.9, which CI tests with .github/requirements-py39.txt, because
+# current mypy, pytest and Playwright need 3.10.
 [project]
 name = "playwright-sessions"
 version = "0.2.0"
 description = "Named, persistent and isolated browser sessions for Playwright and coding agents"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dependencies = []
 
 [dependency-groups]

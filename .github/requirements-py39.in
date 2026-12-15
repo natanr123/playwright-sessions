@@ -1,0 +1,4 @@
+# Test tools for the Python 3.9 jobs in CI. The dev environment (uv.lock) needs
+# Python 3.10+, because current mypy, pytest and Playwright do.
+pytest>=8.3
+playwright>=1.49
