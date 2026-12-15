@@ -19,6 +19,7 @@ import base64
 import contextlib
 import datetime
 import difflib
+import fnmatch
 import hashlib
 import json
 import os
@@ -40,7 +41,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 SCHEMA = 1
 LOOPBACK = "127.0.0.1"
 IS_WINDOWS = os.name == "nt"
@@ -824,7 +825,10 @@ def display_problem(headless: bool) -> str | None:
 # --------------------------------------------------------------------------- store and sessions
 
 
-STORE_DIR = ".playwright-sessions"
+#: In the project's own tmp/ folder, as many projects keep local files (not the system /tmp).
+STORE_DIR = "tmp/playwright-sessions"
+#: Where version 0.2 kept a project's sessions.
+OLD_STORE_DIR = ".playwright-sessions"
 STORE_ID = re.compile(r"[0-9a-f]{32}")
 GITIGNORE = b"# Browser profiles with live sign-ins. Never commit them.\n*\n"
 #: Extensions Chrome installs into every profile by itself.
@@ -842,11 +846,11 @@ def find_store(start: Path) -> tuple[Path | None, str]:
     """Where sessions are kept for a command run in `start`, and why.
 
     $PLAYWRIGHT_SESSIONS_HOME wins. In a git repository: the nearest
-    .playwright-sessions in `start` or above it, up to the repository's root,
-    and else that root (a linked worktree uses the main checkout's). Outside a
-    repository the working folder is the project: the nearest
-    .playwright-sessions in it or above it, below the home folder, and else
-    the working folder itself. In the home folder, its Desktop, Documents and
+    tmp/playwright-sessions in `start` or above it, up to the repository's
+    root, and else that root's (a linked worktree uses the main checkout's).
+    Outside a repository the working folder is the project: the nearest
+    tmp/playwright-sessions in it or above it, below the home folder, and else
+    the working folder's. In the home folder, its Desktop, Documents and
     Downloads, and shared or system folders, it is unclear: the person chooses.
     """
     override = os.environ.get("PLAYWRIGHT_SESSIONS_HOME")
@@ -992,7 +996,8 @@ def unclear_message(here: Path) -> str:
 STORE_README = """This folder holds browser profiles managed by playwright-sessions.
 Each profile keeps live sign-ins: anyone who can read it can act as those accounts.
 Do not copy, share, sync or commit this folder, and keep it out of Docker build
-contexts (.dockerignore). https://github.com/natanr123/playwright-sessions
+contexts (.dockerignore). Deleting it, or cleaning the tmp folder that holds it,
+signs every session out. https://github.com/natanr123/playwright-sessions
 """
 
 UNTRUSTED = (
@@ -1130,18 +1135,30 @@ def extensions_in(profile: Path) -> dict[str, str]:
     return found
 
 
+def project_of(store_root: Path) -> Path:
+    """The project folder a store belongs to: the one holding its tmp/ folder."""
+    parts = Path(STORE_DIR).parts
+    return store_root.parents[len(parts) - 1] if store_root.parts[-len(parts) :] == parts else store_root.parent
+
+
 def docker_exposure(store_root: Path) -> str | None:
-    """A warning when a Docker build of the folder holding the store would copy it."""
-    context = store_root.parent
-    if not any((context / name).is_file() for name in ("Dockerfile", "Containerfile")):
+    """A warning when a Docker build of the project would copy the store."""
+    project = project_of(store_root)
+    if not any((project / name).is_file() for name in ("Dockerfile", "Containerfile")):
         return None
-    ignore = context / ".dockerignore"
-    lines: list[str] = []
-    if ignore.is_file():
-        lines = [line.strip().lstrip("/").rstrip("/") for line in ignore.read_text(errors="replace").splitlines()]
-    if any(line in (STORE_DIR, f"**/{STORE_DIR}", "*", "**", ".*") for line in lines):
-        return None
-    return f"{context} has a Dockerfile: add `{STORE_DIR}/` to {ignore}, or a build copies every session into the image"
+    relative = store_root.relative_to(project).as_posix()
+    pieces = relative.split("/")
+    prefixes = ["/".join(pieces[: index + 1]) for index in range(len(pieces))]  # tmp, tmp/playwright-sessions
+    ignore = project / ".dockerignore"
+    lines = ignore.read_text(errors="replace").splitlines() if ignore.is_file() else []
+    for line in lines:
+        pattern = line.strip().lstrip("/").rstrip("/")
+        if not pattern or pattern.startswith(("#", "!")):
+            continue
+        bare = pattern[3:] if pattern.startswith("**/") else pattern
+        if any(fnmatch.fnmatchcase(prefix, pattern) or fnmatch.fnmatchcase(prefix, bare) for prefix in prefixes):
+            return None
+    return f"{project} has a Dockerfile: add `{relative}/` to {ignore}, or a build copies every session into the image"
 
 
 SYNCED_FOLDER = re.compile(
@@ -1170,20 +1187,29 @@ def sync_warning(store_root: Path, service: str) -> str:
     )
 
 
-def legacy_note(store: Store | None) -> str | None:
-    """Sessions left in version 0.1's per-user folder, if any."""
+def legacy_notes(store: Store | None) -> list[str]:
+    """Sessions left where older versions kept them."""
+    notes = []
     old = legacy_home()
     folder = old / "sessions"
-    if (store is not None and store.root == old.absolute()) or not folder.is_dir():
-        return None
-    names = sorted(entry.name for entry in folder.iterdir() if (entry / "session.json").is_file())
-    if not names:
-        return None
-    return (
-        f"{len(names)} session(s) from version 0.1 are in {old}: {', '.join(names)}. To keep them, review "
-        f"them with `--home {old} trust`, then use that folder with --home or PLAYWRIGHT_SESSIONS_HOME, or "
-        "move a session folder into a project's .playwright-sessions/sessions and run `trust` there"
-    )
+    if (store is None or store.root != old.absolute()) and folder.is_dir():
+        names = sorted(entry.name for entry in folder.iterdir() if (entry / "session.json").is_file())
+        if names:
+            notes.append(
+                f"{len(names)} session(s) from version 0.1 are in {old}: {', '.join(names)}. To keep them, review "
+                f"them with `--home {old} trust`, then use that folder with --home or PLAYWRIGHT_SESSIONS_HOME, or "
+                f"move a session folder into a project's {STORE_DIR}/sessions and run `trust` there"
+            )
+    if store is not None and store.source in ("project", "folder", "found"):
+        older = project_of(store.root) / OLD_STORE_DIR
+        sessions = older / "sessions"
+        if sessions.is_dir() and any((entry / "session.json").is_file() for entry in sessions.iterdir()):
+            notes.append(
+                f"sessions from version 0.2 are in {older}. To keep them, stop their browsers "
+                f"(`--home {older} stop --all`), move that folder to {store.root}, or its session folders into "
+                f"{store.root / 'sessions'} if it exists, then run `trust`"
+            )
+    return notes
 
 
 class Endpoint:
@@ -2155,9 +2181,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         synced = sync_exposure(store.root)
         if synced:
             check("sync", "warn", synced)
-    old = legacy_note(store)
-    if old:
-        check("old sessions", "info", old)
+    for note in legacy_notes(store):
+        check("old sessions", "info", note)
     others = other_users()
     if others:
         check(
@@ -2220,7 +2245,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--home",
         type=Path,
-        help="session folder to use (default: $PLAYWRIGHT_SESSIONS_HOME, else this project's .playwright-sessions)",
+        help="session folder to use (default: $PLAYWRIGHT_SESSIONS_HOME, else this project's tmp/playwright-sessions)",
     )
     commands = parser.add_subparsers(dest="command", metavar="<command>", required=True)
 
@@ -2318,8 +2343,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--origin", action="append", default=[], type=web_origin, help="only import this site, repeatable"
     )
 
-    command = add("init", cmd_init, "make the folder that keeps sessions (default: at the git repository's root)")
-    command.add_argument("folder", nargs="?", help="keep sessions in <folder>/.playwright-sessions")
+    command = add(
+        "init", cmd_init, "make the folder that keeps sessions (default: the project's tmp/playwright-sessions)"
+    )
+    command.add_argument("folder", nargs="?", help="keep sessions in <folder>/tmp/playwright-sessions")
 
     command = add("trust", cmd_trust, "review a session folder this tool did not make here; --yes to use it")
     command.add_argument("--yes", action="store_true", help="confirm, after the person has reviewed it")

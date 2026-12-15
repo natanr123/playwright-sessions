@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented here. The project follows [Semantic Versioning](https://semver.org/).
 
+## 0.3.0 - 2026-12-15
+
+- Sessions are kept in the project's own `tmp/` folder, in `tmp/playwright-sessions/`, where many projects keep local files, instead of `.playwright-sessions/`. The folder's own `.gitignore` keeps it out of git even where the project does not ignore `tmp/`. `doctor` lists sessions left in `.playwright-sessions/` and explains how to move them.
+- The Docker warning recognizes `.dockerignore` entries such as `tmp/`.
+
 ## 0.2.1 - 2026-12-15
 
 - Outside a git repository, the working folder is the project. Its sessions are kept in its `.playwright-sessions/` without a question. The agent asks only when it works in the home folder, its Desktop, Documents or Downloads folder, or a shared or system folder such as `/tmp`.

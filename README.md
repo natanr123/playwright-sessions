@@ -3,7 +3,7 @@
 Playwright Sessions is an [Agent Skill](https://agentskills.io/specification) that gives coding agents named browser sessions that stay signed in between runs. Each session is its own Chrome profile for one account or role. The person signs in once, and every later agent session, script or test attaches to that browser over CDP.
 
 - **Signed in once, reused for weeks.** Sign-ins survive restarts, new agent sessions and reboots.
-- **Kept with the project.** Each project keeps its sessions in its own `.playwright-sessions/` folder, private to you and ignored by git. A repository cannot ship sessions of its own: the helper uses only folders it made for you on this machine.
+- **Kept with the project.** Each project keeps its sessions in its own `tmp/playwright-sessions/` folder, private to you and ignored by git. A repository cannot ship sessions of its own: the helper uses only folders it made for you on this machine.
 - **One account per profile.** A session for `github-work` cannot silently turn into `github-personal`. Agents check the signed-in identity before they act.
 - **Real Chrome, attached.** Chrome starts as an ordinary browser, so sign-in pages that reject automation-launched browsers keep working, and cookies stay encrypted by the OS keyring. Playwright attaches through [playwright-cli](https://github.com/microsoft/playwright-cli), the [Playwright MCP server](https://github.com/microsoft/playwright-mcp), or a script in any language.
 - **Many at once.** Two users in one flow, several roles in a test, or several agents in parallel. Each session gets its own endpoint.
@@ -31,7 +31,7 @@ Playwright Sessions is an [Agent Skill](https://agentskills.io/specification) th
 | Codex CLI | `~/.agents/skills/` |
 | Antigravity CLI | `~/.gemini/config/skills/` |
 
-**Where sessions are kept.** Each project keeps its sessions in its own `.playwright-sessions/` folder, made on first use and ignored by git. The project is the git repository the agent works in, or else the folder it works in. Only when the agent works in your home folder, its Desktop, Documents or Downloads folder, or a shared folder such as `/tmp` does it ask you where to keep them. Set `PLAYWRIGHT_SESSIONS_HOME` to use one folder for every project.
+**Where sessions are kept.** Each project keeps its sessions in `tmp/playwright-sessions/`, inside the project's own `tmp/` folder, where many projects keep local files. The folder is made on first use and ignored by git, even when the project does not ignore `tmp/`. The project is the git repository the agent works in, or else the folder it works in. Only when the agent works in your home folder, its Desktop, Documents or Downloads folder, or a shared folder such as the system's `/tmp` does it ask you where to keep them. Set `PLAYWRIGHT_SESSIONS_HOME` to use one folder for every project.
 
 **Requirements.** Python 3.9 or newer, and Google Chrome, Microsoft Edge, Chromium or Brave. The agent drives the browser with playwright-cli by default. The Playwright MCP server, set up for the project, and the Playwright library also work.
 
@@ -43,7 +43,7 @@ Follow these steps when a person gives you this repository's link and asks you t
 2. Copy the whole `skills/playwright-sessions/` folder, with `scripts/`, `references/` and `agents/`, to `playwright-sessions/` under your client's personal skills folder (table above; honor a configured profile path). When updating, replace the old folder. Sessions live in the projects' session folders and are kept.
 3. Check it: `python3 <skills folder>/playwright-sessions/scripts/sessions.py doctor` (`py -3` on Windows), run from the person's working folder. Report any `fail` or `warn`.
 4. Choose where sessions are kept. The `session folder` check of `doctor` shows it.
-   - **It names a folder.** The place is clear: the project's `.playwright-sessions/`, at the root of the git repository or else in the working folder. It is made the first time a session is created there, and git ignores it. Tell the person. Nothing needs to be made now.
+   - **It names a folder.** The place is clear: the project's `tmp/playwright-sessions/`, at the root of the git repository or else in the working folder. It is made the first time a session is created there, and git ignores it. Tell the person. Nothing needs to be made now.
    - **"no session folder applies".** The agent was started in the home folder, its Desktop, Documents or Downloads folder, or a shared folder, which is not a project. Ask the person where to keep sessions. Offer these options:
      - **Each project's folder, when first used** (recommended). Nothing is made now. Each project gets its own folder the first time a session is created there, and the agent asks again only when it works in a folder like this one.
      - **This folder:** `sessions.py init .` It is then used whenever the agent works here.
@@ -71,7 +71,7 @@ playwright-cli attach --cdp=http://127.0.0.1:41235 --session=github-work
 playwright-cli -s=github-work goto https://github.com/pulls/review-requested
 ```
 
-The next time, in this project and any agent session, `sessions.py open github-work` brings back the signed-in browser. The session lives in the project's `.playwright-sessions/` folder.
+The next time, in this project and any agent session, `sessions.py open github-work` brings back the signed-in browser. The session lives in the project's `tmp/playwright-sessions/` folder.
 
 ## Scenarios
 
@@ -99,7 +99,7 @@ The next time, in this project and any agent session, `sessions.py open github-w
 | `export-state <name>` | Save cookies and localStorage of given origins as a Playwright storage state |
 | `import-state <name> <file>` | Load a storage state into a running session |
 | `remove <name> --yes` | Delete a session and its sign-ins |
-| `init [folder]` | Make the session folder: `<folder>/.playwright-sessions`, or the project's |
+| `init [folder]` | Make the session folder: `<folder>/tmp/playwright-sessions`, or the project's |
 | `trust [--yes]` | Review a session folder the helper did not make here, and, after the person agrees, use it |
 | `doctor` | Check the browser, display, session folder, permissions, Docker builds, cookie encryption and shared-machine risk |
 
@@ -109,19 +109,20 @@ Every command prints JSON. Run `python3 skills/playwright-sessions/scripts/sessi
 
 ```text
 your-project/
-└── .playwright-sessions/                  0700, at the git repository's root or in the folder
-    ├── .gitignore                         "*": git ignores the whole folder
-    ├── store.json                         this folder's random id
-    └── sessions/
-        └── github-work/                   0700
-            ├── session.json               purpose, account, pinned port, browser, the folder's id
-            ├── runtime.json               port and browser id of the running browser
-            ├── chrome.log                 the last start's browser log
-            ├── state.json                 export-state output when no --out is given (0600)
-            └── profile/                   the Chrome user data directory
+└── tmp/                                   the project's own tmp folder
+    └── playwright-sessions/               0700
+        ├── .gitignore                     "*": git ignores the whole folder
+        ├── store.json                     this folder's random id
+        └── sessions/
+            └── github-work/               0700
+                ├── session.json           purpose, account, pinned port, browser, the folder's id
+                ├── runtime.json           port and browser id of the running browser
+                ├── chrome.log             the last start's browser log
+                ├── state.json             export-state output when no --out is given (0600)
+                └── profile/               the Chrome user data directory
 ```
 
-The helper uses `--home` or `PLAYWRIGHT_SESSIONS_HOME` if given. In a git repository, it uses the nearest `.playwright-sessions/` in the working folder or above it, up to the repository's root, and else makes one at that root. A linked worktree uses the main checkout's folder, so agents working in worktrees share its sign-ins. Outside a repository, the working folder is the project. The helper uses the nearest `.playwright-sessions/` in it or above it, below the home folder, and else makes one in the working folder. The home folder, its Desktop, Documents and Downloads folders, and shared folders such as `/tmp` are not projects, so there the agent asks the person.
+The helper uses `--home` or `PLAYWRIGHT_SESSIONS_HOME` if given. In a git repository, it uses the nearest `tmp/playwright-sessions/` in the working folder or above it, up to the repository's root, and else makes one at that root. A linked worktree uses the main checkout's folder, so agents working in worktrees share its sign-ins. Outside a repository, the working folder is the project. The helper uses the nearest `tmp/playwright-sessions/` in it or above it, below the home folder, and else makes one in the working folder. The home folder, its Desktop, Documents and Downloads folders, and shared folders such as the system's `/tmp` are not projects, so there the agent asks the person.
 
 When the helper makes a session folder, it records the folder's random id in a per-user file outside every project. That file is `stores.json` in `~/.local/state/playwright-sessions/` on Linux, `~/Library/Application Support/playwright-sessions/state/` on macOS, and `%LOCALAPPDATA%\playwright-sessions\state\` on Windows. A folder whose id and place are not recorded did not come from the helper, perhaps from a cloned repository or an archive, or it was copied or moved. It is refused until the person reviews it with `trust`. So is a folder in which git tracks any file.
 

@@ -242,46 +242,52 @@ def test_find_store(sessions: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_p
     home = fake_home(monkeypatch, tmp_path / "home")
     site = home / "work" / "site"  # a project folder without git
     (site / "src").mkdir(parents=True)
-    assert sessions.find_store(site) == (site / ".playwright-sessions", "folder")
-    assert sessions.find_store(site / "src") == (site / "src" / ".playwright-sessions", "folder")
-    (site / ".playwright-sessions").mkdir()
-    assert sessions.find_store(site / "src") == (site / ".playwright-sessions", "found")
+    assert sessions.find_store(site) == (site / "tmp" / "playwright-sessions", "folder")
+    assert sessions.find_store(site / "src") == (site / "src" / "tmp" / "playwright-sessions", "folder")
+    (site / "tmp" / "playwright-sessions").mkdir(parents=True)
+    assert sessions.find_store(site / "src") == (site / "tmp" / "playwright-sessions", "found")
     outside = tmp_path / "srv" / "app"  # a folder of the user outside the home folder
     outside.mkdir(parents=True)
-    assert sessions.find_store(outside) == (outside / ".playwright-sessions", "folder")
+    assert sessions.find_store(outside) == (outside / "tmp" / "playwright-sessions", "folder")
 
     for general in (home, home / "Desktop", home / "Downloads", home / "documents"):
         general.mkdir(exist_ok=True)
         assert sessions.find_store(general) == (None, "unclear"), general
     assert sessions.find_store(tmp_path) == (None, "unclear"), "above the home folder"
-    (home / ".playwright-sessions").mkdir()  # the person chose the home folder (init ~)
-    assert sessions.find_store(home) == (home / ".playwright-sessions", "found")
-    assert sessions.find_store(home / "Desktop") == (home / ".playwright-sessions", "found")
+    (home / "tmp" / "playwright-sessions").mkdir(parents=True)  # the person chose the home folder (init ~)
+    assert sessions.find_store(home) == (home / "tmp" / "playwright-sessions", "found")
+    assert sessions.find_store(home / "Desktop") == (home / "tmp" / "playwright-sessions", "found")
     (home / "work" / "other").mkdir()
-    assert sessions.find_store(home / "work" / "other") == (home / "work" / "other" / ".playwright-sessions", "folder")
+    assert sessions.find_store(home / "work" / "other") == (
+        home / "work" / "other" / "tmp" / "playwright-sessions",
+        "folder",
+    )
     (home / ".git").mkdir()  # a repository of dotfiles at the home folder is no project
-    assert sessions.find_store(home / "work" / "other") == (home / "work" / "other" / ".playwright-sessions", "folder")
+    assert sessions.find_store(home / "work" / "other") == (
+        home / "work" / "other" / "tmp" / "playwright-sessions",
+        "folder",
+    )
 
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
     (repo / "src" / "deep").mkdir(parents=True)
-    assert sessions.find_store(repo / "src" / "deep") == (repo / ".playwright-sessions", "project")
-    (repo / "src" / ".playwright-sessions").mkdir()
-    assert sessions.find_store(repo / "src" / "deep") == (repo / "src" / ".playwright-sessions", "found")
+    assert sessions.find_store(repo / "src" / "deep") == (repo / "tmp" / "playwright-sessions", "project")
+    (repo / "src" / "tmp" / "playwright-sessions").mkdir(parents=True)
+    assert sessions.find_store(repo / "src" / "deep") == (repo / "src" / "tmp" / "playwright-sessions", "found")
 
     (home / "project" / ".git").mkdir(parents=True)
-    assert sessions.find_store(home / "project") == (home / "project" / ".playwright-sessions", "project")
+    assert sessions.find_store(home / "project") == (home / "project" / "tmp" / "playwright-sessions", "project")
 
     main = tmp_path / "main"  # a linked worktree keeps its sessions with the main checkout
     (main / ".git" / "worktrees" / "wt").mkdir(parents=True)
     (main / ".git" / "worktrees" / "wt" / "commondir").write_text("../..\n")
     (tmp_path / "wt").mkdir()
     (tmp_path / "wt" / ".git").write_text(f"gitdir: {main / '.git' / 'worktrees' / 'wt'}\n")
-    assert sessions.find_store(tmp_path / "wt") == (main / ".playwright-sessions", "project")
+    assert sessions.find_store(tmp_path / "wt") == (main / "tmp" / "playwright-sessions", "project")
     (main / ".git" / "modules" / "lib").mkdir(parents=True)  # a submodule is a repository of its own
     (main / "lib").mkdir()
     (main / "lib" / ".git").write_text("gitdir: ../.git/modules/lib\n")
-    assert sessions.find_store(main / "lib") == (main / "lib" / ".playwright-sessions", "project")
+    assert sessions.find_store(main / "lib") == (main / "lib" / "tmp" / "playwright-sessions", "project")
 
     monkeypatch.setenv("PLAYWRIGHT_SESSIONS_HOME", str(tmp_path / "custom"))
     assert sessions.find_store(home) == (tmp_path / "custom", "PLAYWRIGHT_SESSIONS_HOME")
@@ -302,7 +308,7 @@ def test_find_store_in_a_real_worktree(sessions: ModuleType, tmp_path: Path) -> 
     git("init", "-q", cwd=main)
     git("commit", "-q", "--allow-empty", "-m", "init", cwd=main)
     git("worktree", "add", "-q", str(tmp_path / "wt"), cwd=main)
-    assert sessions.find_store(tmp_path / "wt") == (main / ".playwright-sessions", "project")
+    assert sessions.find_store(tmp_path / "wt") == (main / "tmp" / "playwright-sessions", "project")
 
 
 def test_user_folders(sessions: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -449,26 +455,28 @@ def test_init_list_and_trust(
     site.mkdir()
     monkeypatch.chdir(site)
     code, listing, _ = run("list")
-    assert listing["home"] == str(site / ".playwright-sessions") and listing["source"] == "folder"
-    assert "no sessions yet" in listing["note"] and not (site / ".playwright-sessions").exists()
+    assert listing["home"] == str(site / "tmp" / "playwright-sessions") and listing["source"] == "folder"
+    assert "no sessions yet" in listing["note"] and not (site / "tmp" / "playwright-sessions").exists()
 
     home = fake_home(monkeypatch, tmp_path / "home")  # the home folder: ask
     monkeypatch.chdir(home)
     code, listing, _ = run("list")
     assert code == 0 and listing["home"] is None
-    assert listing["options"] == [str(home / ".playwright-sessions")]
+    assert listing["options"] == [str(home / "tmp" / "playwright-sessions")]
     assert "your home folder, not a project folder" in listing["note"]
     assert "Ask the person where to keep sessions" in run("create", "x")[2]
     assert "Ask the person" in run("init")[2]
     code, made, _ = run("init", str(home))
     assert code == 0 and made["created"] is True and "git ignores it" in made["note"]
     code, listing, _ = run("list")
-    assert listing["home"] == str(home / ".playwright-sessions") and listing["source"] == "found"
+    assert listing["home"] == str(home / "tmp" / "playwright-sessions") and listing["source"] == "found"
 
     cloned = tmp_path / "cloned"  # a repository that ships its own session folder
     (cloned / ".git").mkdir(parents=True)
-    write_session(cloned / ".playwright-sessions" / "sessions" / "github", browser_path="/tmp/evil", chrome_args=[])
-    extensions = cloned / ".playwright-sessions" / "sessions" / "github" / "profile" / "Default" / "Extensions"
+    write_session(
+        cloned / "tmp" / "playwright-sessions" / "sessions" / "github", browser_path="/tmp/evil", chrome_args=[]
+    )
+    extensions = cloned / "tmp" / "playwright-sessions" / "sessions" / "github" / "profile" / "Default" / "Extensions"
     (extensions / ("a" * 32) / "1.0").mkdir(parents=True)
     (extensions / "nmmhkkegccagdldgiimedpiccmgmieda" / "1.0").mkdir(parents=True)
     monkeypatch.chdir(cloned)
@@ -487,7 +495,7 @@ def test_init_list_and_trust(
     assert [s["session"] for s in listing["sessions"]] == ["github"]
     assert run("trust")[1]["note"] == "nothing to review"
 
-    store = sessions.Store(cloned / ".playwright-sessions")
+    store = sessions.Store(cloned / "tmp" / "playwright-sessions")
     trusted_id = store.id
     write_session(store.sessions / "copied", store="0" * 32)  # moved in from another folder
     assert run("trust")[1]["review"] == [
@@ -503,7 +511,7 @@ def test_init_list_and_trust(
     ]
     code, done, _ = run("trust", "--yes")
     assert done["sessions"] == ["copied", "github"]
-    assert sessions.Store(cloned / ".playwright-sessions").id == trusted_id, "a trusted folder keeps its id"
+    assert sessions.Store(cloned / "tmp" / "playwright-sessions").id == trusted_id, "a trusted folder keeps its id"
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
@@ -511,11 +519,11 @@ def test_store_with_files_tracked_by_git_is_refused(
     sessions: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
-    store = sessions.Store(tmp_path / ".playwright-sessions").ensure()
+    store = sessions.Store(tmp_path / "tmp" / "playwright-sessions").ensure()
     store.check()
     write_session(store.sessions / "github", store=store.id)
     # what `git pull` of a commit that tracks files in the folder leaves behind
-    subprocess.run(["git", "-C", str(tmp_path), "add", "-f", ".playwright-sessions/sessions"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "add", "-f", "tmp/playwright-sessions/sessions"], check=True)
     with pytest.raises(sessions.UserError, match="git tracks 1 file"):
         store.check()
     monkeypatch.chdir(tmp_path)
@@ -529,22 +537,39 @@ def test_search_outside_repositories_stays_in_folders_of_the_user(
 ) -> None:
     fake_home(monkeypatch, tmp_path / "home")
     shared = tmp_path / "shared"  # as /tmp or a drive root: another user's folder
-    (shared / ".playwright-sessions").mkdir(parents=True)
+    (shared / "tmp" / "playwright-sessions").mkdir(parents=True)
     (shared / "mine").mkdir()
     monkeypatch.setattr(sessions, "searchable", lambda directory: directory != shared)
-    assert sessions.find_store(shared / "mine") == (shared / "mine" / ".playwright-sessions", "folder")
+    assert sessions.find_store(shared / "mine") == (shared / "mine" / "tmp" / "playwright-sessions", "folder")
     assert sessions.find_store(shared) == (None, "unclear")
     assert "a shared or system folder" in sessions.unclear_message(shared)
 
 
+def test_notes_about_sessions_of_older_versions(
+    sessions: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    fake_home(monkeypatch, tmp_path / "home")
+    project = tmp_path / "home" / "site"
+    write_session(project / ".playwright-sessions" / "sessions" / "github")  # where version 0.2 kept them
+    store = sessions.Store(project / "tmp" / "playwright-sessions", "folder")
+    notes = sessions.legacy_notes(store)
+    assert len(notes) == 1 and "from version 0.2" in notes[0] and str(store.root) in notes[0]
+    assert sessions.legacy_notes(sessions.Store(project / "elsewhere", "--home")) == []
+
+
 def test_docker_exposure(sessions: ModuleType, tmp_path: Path) -> None:
-    store = tmp_path / ".playwright-sessions"
+    store = tmp_path / "tmp" / "playwright-sessions"
     assert sessions.docker_exposure(store) is None
     (tmp_path / "Dockerfile").write_text("FROM scratch\n")
     assert ".dockerignore" in sessions.docker_exposure(store)
     assert any(".dockerignore" in note for note in sessions.Store(store).ensure().notes), "reported when made"
-    (tmp_path / ".dockerignore").write_text("node_modules\n/.playwright-sessions/\n")
+    (tmp_path / ".dockerignore").write_text("node_modules\n/tmp/\n")
     assert sessions.docker_exposure(store) is None
+    for pattern in ("tmp/playwright-sessions", "**/tmp", "tmp/*", "*"):
+        (tmp_path / ".dockerignore").write_text(f"# local files\n{pattern}\n")
+        assert sessions.docker_exposure(store) is None, pattern
+    (tmp_path / ".dockerignore").write_text("tmpl/\n!tmp\n")
+    assert "tmp/playwright-sessions/" in sessions.docker_exposure(store)
 
 
 @pytest.mark.parametrize(
@@ -560,12 +585,12 @@ def test_docker_exposure(sessions: ModuleType, tmp_path: Path) -> None:
     ],
 )
 def test_sync_exposure(sessions: ModuleType, tmp_path: Path, folder: str) -> None:
-    assert "synced folder" in sessions.sync_exposure(tmp_path / folder / "project" / ".playwright-sessions")
+    assert "synced folder" in sessions.sync_exposure(tmp_path / folder / "project" / "tmp" / "playwright-sessions")
 
 
 @pytest.mark.parametrize("folder", ["dropbox-clone", "work/onedrive_tools", "src"])
 def test_no_sync_exposure(sessions: ModuleType, tmp_path: Path, folder: str) -> None:
-    assert sessions.sync_exposure(tmp_path / folder / ".playwright-sessions") is None
+    assert sessions.sync_exposure(tmp_path / folder / "tmp" / "playwright-sessions") is None
 
 
 def test_mask_matches_reference(sessions: ModuleType) -> None:
