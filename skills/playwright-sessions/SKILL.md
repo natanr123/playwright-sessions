@@ -4,13 +4,13 @@ description: Create, open, reuse, switch and stop named browser sessions that st
 license: MIT
 compatibility: Python 3.9+ and Google Chrome, Microsoft Edge, Chromium or Brave. Linux, macOS and Windows. Drives through playwright-cli, the Playwright MCP server, or Playwright scripts in any language.
 metadata:
-  version: 0.2.0
+  version: 0.2.1
   repository: https://github.com/natanr123/playwright-sessions
 ---
 
 # Playwright sessions
 
-A **session** is one named Chrome profile that keeps its sign-ins between runs: cookies, localStorage, IndexedDB, everything a real browser keeps. The helper starts Chrome on that profile normally (not through Playwright) with a DevTools endpoint on `127.0.0.1`, and Playwright attaches to it over CDP. Each project keeps its sessions in a `.playwright-sessions/` folder at the root of its git repository. The folder is private to the user and ignored by git, and its sessions survive agent sessions and reboots.
+A **session** is one named Chrome profile that keeps its sign-ins between runs: cookies, localStorage, IndexedDB, everything a real browser keeps. The helper starts Chrome on that profile normally (not through Playwright) with a DevTools endpoint on `127.0.0.1`, and Playwright attaches to it over CDP. Each project keeps its sessions in a `.playwright-sessions/` folder: at the root of its git repository, or in the working folder when it is not in one. The folder is private to the user and ignored by git, and its sessions survive agent sessions and reboots.
 
 **Running the helper.** `scripts/sessions.py` is in this skill's folder (in Claude Code: `${CLAUDE_SKILL_DIR}`). Run it by its full path from the user's working directory, with `python3` (`py -3` on Windows). Below, `sessions.py <command>` is short for that. It uses only the Python standard library. Each command prints JSON, or `error: …` on stderr with exit code 1. Run `sessions.py <command> --help` for every option.
 
@@ -38,7 +38,7 @@ sessions.py list
 
 Choose by `purpose` and `account`. If the request does not make the session clear, ask the person and offer the listed names.
 
-If `list` gives `"home": null`, no session folder applies here, because the working folder is not in a git repository. Ask the person where to keep sessions. Offer the folders in `options` (this folder, or their home folder for work outside projects) or another folder, then run `sessions.py init <folder>`. Running `init` with no folder inside a repository makes the folder at the repository's root.
+If `list` gives `"home": null`, the working folder is not a project folder. It is the home folder, its Desktop, Documents or Downloads folder, or a shared or system folder such as `/tmp`, so it is not clear where to keep sessions. Ask the person. Offer the folder of the project they work on, the folders in `options`, or another folder they own. Then run `sessions.py init <folder>`, and run later commands from that folder.
 
 If no session fits, create one, with notes that say what it is for. When `create` reports that it made the folder, tell the person where their sessions are kept:
 
@@ -102,6 +102,6 @@ When given `https://github.com/natanr123/playwright-sessions`, follow the instal
 The helper looks for the session folder in this order:
 
 1. `--home <folder>`, or the `PLAYWRIGHT_SESSIONS_HOME` environment variable. Set the variable to share one set of sessions across projects.
-2. The nearest `.playwright-sessions/` folder in the working folder or above it, up to the root of the git repository.
-3. That repository root, where the folder is made on first use. A linked worktree uses the main checkout's root.
-4. Outside any repository, the search continues upward through the person's own folders up to their home folder, so `~/.playwright-sessions` serves work outside projects. If nothing applies, ask the person (see "Pick or create a session").
+2. In a git repository: the nearest `.playwright-sessions/` folder in the working folder or above it, up to the repository's root, and else the root itself, where the folder is made on first use. A linked worktree uses the main checkout's root.
+3. Outside a repository, the working folder is the project: the nearest `.playwright-sessions/` in it or above it, below the home folder, and else the working folder itself, made on first use.
+4. In the home folder, its Desktop, Documents and Downloads folders, and shared or system folders, the place is not clear: ask the person (see "Pick or create a session"). Once they choose the home folder (`init ~`), it serves the home folder and those three folders.

@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here. The project follows [Semantic Versioning](https://semver.org/).
 
+## 0.2.1 - 2026-12-15
+
+- Outside a git repository, the working folder is the project. Its sessions are kept in its `.playwright-sessions/` without a question. The agent asks only when it works in the home folder, its Desktop, Documents or Downloads folder, or a shared or system folder such as `/tmp`.
+- A session folder made in the home folder (`init ~`) serves the home folder and those three folders, not every folder below the home folder.
+- A git repository at the home folder, as some people keep for dotfiles, no longer makes the home folder the project of every folder below it.
+
 ## 0.2.0 - 2026-12-15
 
 Sessions are now kept with each project. Version 0.1 kept them in one per-user folder; `doctor` lists any left there and explains how to keep them.

@@ -40,7 +40,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 SCHEMA = 1
 LOOPBACK = "127.0.0.1"
 IS_WINDOWS = os.name == "nt"
@@ -834,38 +834,59 @@ CHROME_EXTENSIONS = {
 }
 
 
+#: Folders in the home folder that hold files of every kind rather than one project.
+GENERAL_FOLDERS = ("desktop", "documents", "downloads")
+
+
 def find_store(start: Path) -> tuple[Path | None, str]:
     """Where sessions are kept for a command run in `start`, and why.
 
-    $PLAYWRIGHT_SESSIONS_HOME wins. Otherwise the nearest .playwright-sessions
-    folder in `start` or above it, up to the root of its git repository, and
-    else that root: each project keeps its own sessions. Outside a repository
-    the search goes on upward, so ~/.playwright-sessions serves the home folder.
-    When nothing applies the location is unclear and the person chooses (init).
+    $PLAYWRIGHT_SESSIONS_HOME wins. In a git repository: the nearest
+    .playwright-sessions in `start` or above it, up to the repository's root,
+    and else that root (a linked worktree uses the main checkout's). Outside a
+    repository the working folder is the project: the nearest
+    .playwright-sessions in it or above it, below the home folder, and else
+    the working folder itself. In the home folder, its Desktop, Documents and
+    Downloads, and shared or system folders, it is unclear: the person chooses.
     """
     override = os.environ.get("PLAYWRIGHT_SESSIONS_HOME")
     if override:
         return Path(override).expanduser(), "PLAYWRIGHT_SESSIONS_HOME"
     start = start.absolute()
-    project = git_root(start)
     home = Path.home().absolute()
+    project = git_root(start)
+    if project is not None and project != home:  # a repository at the home folder holds dotfiles
+        for directory in (start, *start.parents):
+            candidate = directory / STORE_DIR
+            if candidate.is_dir() or candidate.is_symlink():
+                return candidate, "found"
+            if directory == project:
+                return main_checkout(project) / STORE_DIR, "project"
+    if not searchable(start) or start in home.parents:
+        return None, "unclear"  # a shared or system folder: never look for sessions there
+    general = general_folder(start)
     for directory in (start, *start.parents):
-        if project is None and not searchable(directory):
+        above_project = (directory == home and not general) or directory in home.parents
+        if directory != start and (above_project or not searchable(directory)):
             break
         candidate = directory / STORE_DIR
         if candidate.is_dir() or candidate.is_symlink():
             return candidate, "found"
-        if directory == project:
-            return main_checkout(project) / STORE_DIR, "project"
-        if project is None and directory == home:
-            break
-    return None, "unclear"
+    if general:
+        return None, "unclear"
+    return start / STORE_DIR, "folder"
+
+
+def general_folder(folder: Path) -> bool:
+    """The home folder, or its Desktop, Documents or Downloads folder."""
+    home = Path.home().absolute()
+    return folder == home or (folder.parent == home and folder.name.lower() in GENERAL_FOLDERS)
 
 
 def searchable(directory: Path) -> bool:
-    """Outside a repository, whether to look for a session folder in
-    `directory`: only in folders the user owns, never in shared places such as
-    /tmp or a drive root, where another user could plant one."""
+    """Outside a repository, whether `directory` may hold a session folder:
+    only folders the user owns, never shared places such as /tmp or a drive
+    root, where another user could plant one."""
     if IS_WINDOWS:
         return directory != Path(directory.anchor)
     try:
@@ -955,11 +976,16 @@ def remember_store(store_id: str, root: Path) -> None:
 
 
 def unclear_message(here: Path) -> str:
-    this_folder = f"this folder ({here}), " if searchable(here) else ""
+    here = here.absolute()
+    if general_folder(here):
+        what = "your home folder" if here == Path.home().absolute() else f"your {here.name} folder"
+        offer = f"the folder of the project they work on, or {here} itself"
+    else:
+        what, offer = "a shared or system folder", "the folder of the project they work on"
     return (
-        f"no session folder applies to {here}: it is not inside a git repository, and there is no "
-        f"{STORE_DIR} folder here or above it. Ask the person where to keep sessions. Offer {this_folder}their "
-        f"home folder ({Path.home()}, used outside projects) or another folder they own, then run `init <folder>`"
+        f"no session folder applies to {here}: it is {what}, not a project folder. Ask the person where "
+        f"to keep sessions. Offer {offer}, or another folder they own. Then run `init <folder>`, and run "
+        "later commands from that folder"
     )
 
 
@@ -1561,9 +1587,8 @@ def store_of(args: argparse.Namespace) -> Store:
 def cmd_list(args: argparse.Namespace) -> None:
     store = current_store(args)
     if store is None:
-        here = Path.cwd()
-        folders = [folder for folder in (here, Path.home()) if searchable(folder)]
-        options = [str(folder / STORE_DIR) for folder in dict.fromkeys(folders)]
+        here = Path.cwd().absolute()
+        options = [str(here / STORE_DIR)] if general_folder(here) else []
         emit({"home": None, "sessions": [], "note": unclear_message(here), "options": options})
         return
     sessions = []
@@ -2096,7 +2121,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "--home": "set by --home",
             "PLAYWRIGHT_SESSIONS_HOME": "set by PLAYWRIGHT_SESSIONS_HOME",
             "found": "found in this folder or above",
-            "project": "this project's folder",
+            "project": "this git repository's folder",
+            "folder": "this folder, which is not in a git repository",
         }.get(source, source)
         check("session folder", "ok", f"{store.root} ({why}{'' if store.exists() else ', made on first use'})")
         if store.exists():
