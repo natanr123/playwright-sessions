@@ -1,0 +1,31 @@
+# Python environments, caches and builds
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+*.egg-info/
+
+# Editors and operating systems
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Credentials and machine-local files
+.env
+.env.*
+!.env.example
+secrets/
+playwright/.auth/
+.claude/settings.local.json
+
+# Scratch files and browser-tool output (snapshots contain page text)
+tmp/
+.playwright-cli/
+.playwright-mcp/
+*.log

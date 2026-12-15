@@ -1,0 +1,4 @@
+interface:
+  display_name: "Playwright Sessions"
+  short_description: "Signed-in, isolated browser sessions for Playwright"
+  default_prompt: "Use $playwright-sessions to open the right signed-in browser session for this task."

@@ -1,0 +1,1790 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Named, persistent and isolated browser sessions for Playwright and coding agents.
+
+A session is one Chrome profile (a user data directory) that keeps its sign-ins
+between runs. This tool starts Chrome on that profile the ordinary way, with a
+DevTools endpoint on 127.0.0.1, and Playwright attaches to it over CDP:
+`playwright-cli attach --cdp=<endpoint>`, the Playwright MCP's `--cdp-endpoint`,
+or `connect_over_cdp()` / `connectOverCDP()` in a script.
+
+Every command prints JSON on stdout. Errors go to stderr with a nonzero exit.
+Standard library only. Python 3.9 or newer.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import contextlib
+import datetime
+import difflib
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+VERSION = "0.1.0"
+SCHEMA = 1
+LOOPBACK = "127.0.0.1"
+IS_WINDOWS = os.name == "nt"
+
+NAME_PATTERN = re.compile(r"[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?")
+WINDOWS_RESERVED = {"con", "prn", "aux", "nul"} | {f"{p}{i}" for p in ("com", "lpt") for i in range(1, 10)}
+BROWSER_PATH_PATTERN = re.compile(r"/devtools/browser/[0-9A-Fa-f-]{8,64}")
+DEVTOOLS_LINE = re.compile(rb"DevTools listening on ws://127\.0\.0\.1:(\d{1,5})(/devtools/browser/[0-9A-Fa-f-]{8,64})")
+
+#: Flags this tool owns, or that would weaken the session's security. They are
+#: refused in --chrome-arg, with the reason shown to the caller.
+FORBIDDEN_FLAGS = {
+    "--user-data-dir": "the session chooses its own profile directory",
+    "--profile-directory": "a session is exactly one profile; create another session instead",
+    "--remote-debugging-port": "use --port",
+    "--remote-debugging-pipe": "sessions attach over a loopback DevTools port",
+    "--remote-debugging-io-pipes": "sessions attach over a loopback DevTools port",
+    "--remote-debugging-address": "the DevTools port must stay on 127.0.0.1",
+    "--remote-allow-origins": "it would let web pages connect to the DevTools port",
+    "--headless": "use --headless",
+    "--password-store": "it changes how cookies are encrypted and can sign the profile out",
+    "--use-mock-keychain": "it changes how cookies are encrypted and can sign the profile out",
+    "--disable-web-security": "it turns off the same-origin policy in a signed-in profile",
+    "--enable-automation": "sessions run as an ordinary browser",
+}
+#: Accepted, with a warning in the command's output.
+RISKY_FLAGS = {
+    "--ignore-certificate-errors": "TLS errors are ignored for every site in this profile",
+    "--no-sandbox": "the renderer sandbox is off",
+    "--allow-running-insecure-content": "HTTPS pages may load HTTP scripts",
+    "--unsafely-treat-insecure-origin-as-secure": "an HTTP origin is treated as secure",
+    "--disable-site-isolation-trials": "site isolation is off",
+}
+
+#: Executables per channel. Linux names are looked up on PATH; macOS paths are
+#: tried under /Applications and ~/Applications; Windows paths under Program
+#: Files and %LOCALAPPDATA%.
+CHANNELS: dict[str, dict[str, list[str]]] = {
+    "chrome": {
+        "linux": ["google-chrome", "google-chrome-stable", "/opt/google/chrome/chrome"],
+        "darwin": ["Google Chrome.app/Contents/MacOS/Google Chrome"],
+        "win32": [r"Google\Chrome\Application\chrome.exe"],
+    },
+    "chrome-beta": {
+        "linux": ["google-chrome-beta", "/opt/google/chrome-beta/chrome"],
+        "darwin": ["Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta"],
+        "win32": [r"Google\Chrome Beta\Application\chrome.exe"],
+    },
+    "chrome-dev": {
+        "linux": ["google-chrome-unstable", "/opt/google/chrome-unstable/chrome"],
+        "darwin": ["Google Chrome Dev.app/Contents/MacOS/Google Chrome Dev"],
+        "win32": [r"Google\Chrome Dev\Application\chrome.exe"],
+    },
+    "chrome-canary": {
+        "linux": ["google-chrome-canary", "/opt/google/chrome-canary/chrome"],
+        "darwin": ["Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"],
+        "win32": [r"Google\Chrome SxS\Application\chrome.exe"],
+    },
+    "msedge": {
+        "linux": ["microsoft-edge", "microsoft-edge-stable", "/opt/microsoft/msedge/msedge"],
+        "darwin": ["Microsoft Edge.app/Contents/MacOS/Microsoft Edge"],
+        "win32": [r"Microsoft\Edge\Application\msedge.exe"],
+    },
+    "chromium": {
+        "linux": ["chromium", "chromium-browser"],
+        "darwin": ["Chromium.app/Contents/MacOS/Chromium"],
+        "win32": [r"Chromium\Application\chrome.exe"],
+    },
+    "brave": {
+        "linux": ["brave-browser", "brave"],
+        "darwin": ["Brave Browser.app/Contents/MacOS/Brave Browser"],
+        "win32": [r"BraveSoftware\Brave-Browser\Application\brave.exe"],
+    },
+}
+CHANNEL_ORDER = ("chrome", "msedge", "chromium", "brave", "chrome-beta", "chrome-dev", "chrome-canary")
+
+
+class UserError(Exception):
+    """A problem the caller can fix. Printed without a traceback."""
+
+
+# --------------------------------------------------------------------------- utilities
+
+
+def now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def session_name(value: str) -> str:
+    if not NAME_PATTERN.fullmatch(value) or ".." in value or value.split(".")[0] in WINDOWS_RESERVED:
+        raise argparse.ArgumentTypeError(
+            f"invalid session name {value!r}: use 1-64 lowercase letters, digits, '.', '_' or '-', "
+            "starting and ending with a letter or digit, for example github-work or app-admin"
+        )
+    return value
+
+
+def port_number(value: str) -> int:
+    try:
+        port = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid port {value!r}") from None
+    if not 1024 <= port <= 65535:
+        raise argparse.ArgumentTypeError("use a port from 1024 to 65535")
+    return port
+
+
+def port_or_auto(value: str) -> int:
+    return 0 if value == "auto" else port_number(value)
+
+
+def http_url(value: str) -> str:
+    """A URL a session may be opened on: http(s) or about:blank, never a flag."""
+    if value == "about:blank":
+        return value
+    parts = urllib.parse.urlsplit(value)
+    if parts.scheme not in ("http", "https") or not parts.hostname or any(c in value for c in "\r\n\0 "):
+        raise argparse.ArgumentTypeError(f"use an http(s) URL or about:blank, not {value!r}")
+    return value
+
+
+def web_origin(value: str) -> str:
+    """Normalize to scheme://host[:port], for storage state."""
+    parts = urllib.parse.urlsplit(value)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise argparse.ArgumentTypeError(f"use an http(s) origin such as https://app.example.com, not {value!r}")
+    host = parts.hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    default = {"http": 80, "https": 443}[parts.scheme]
+    port = f":{parts.port}" if parts.port and parts.port != default else ""
+    return f"{parts.scheme}://{host}{port}"
+
+
+def origin_of(url: str) -> str | None:
+    try:
+        return web_origin(url)
+    except (argparse.ArgumentTypeError, ValueError):
+        return None
+
+
+def redact_url(url: str) -> str:
+    """Keep scheme, host and path. Drop credentials, query and fragment, which
+    often carry tokens (OAuth codes, magic links); shorten token-like path parts."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "<unparseable URL>"
+    if parts.scheme in ("about", "chrome", "edge", "brave"):
+        return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    if parts.scheme not in ("http", "https"):
+        return f"{parts.scheme}:" if parts.scheme else "<unknown>"
+    host = parts.hostname or ""
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    segments = [
+        "<redacted>" if len(s) >= 32 and re.fullmatch(r"[A-Za-z0-9._~%+=-]+", s) else s for s in parts.path.split("/")
+    ]
+    suffix = "?…" if parts.query or parts.fragment else ""
+    return f"{parts.scheme}://{host}{'/'.join(segments) or '/'}{suffix}"
+
+
+def check_flags(flags: list[str]) -> list[str]:
+    """Validate extra Chrome flags. Returns warnings; raises on forbidden ones."""
+    warnings = []
+    for flag in flags:
+        if not flag.startswith("--") or flag == "--" or any(c in flag for c in "\r\n\0"):
+            raise UserError(f"--chrome-arg takes one Chrome switch such as --chrome-arg=--lang=de, not {flag!r}")
+        switch = flag.split("=", 1)[0].lower()
+        if switch in FORBIDDEN_FLAGS:
+            raise UserError(f"{switch} is not allowed: {FORBIDDEN_FLAGS[switch]}")
+        if switch in RISKY_FLAGS:
+            warnings.append(f"{switch}: {RISKY_FLAGS[switch]}")
+    return warnings
+
+
+def write_private(path: Path, data: bytes) -> None:
+    """Atomically write a file readable only by the current user."""
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if not IS_WINDOWS:
+            os.chmod(temp, 0o600)
+        os.replace(temp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp)
+        raise
+
+
+def write_json(path: Path, value: Any) -> None:
+    write_private(path, (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+
+
+def read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as error:
+        raise UserError(f"cannot read {path}: {error}") from None
+
+
+def harden_dir(path: Path, fix: bool = True) -> str | None:
+    """Make a directory private to the current user (or, without `fix`, report
+    that it is not). Refuse one owned by someone else."""
+    if IS_WINDOWS:
+        return None  # %LOCALAPPDATA% is private to the user by its default ACL.
+    info = path.stat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise UserError(f"{path} is not a directory")
+    if info.st_uid != os.geteuid():
+        raise UserError(f"{path} belongs to another user. Use a directory you own (see --home)")
+    mode = stat.S_IMODE(info.st_mode)
+    if mode & 0o077:
+        if not fix:
+            return f"{path} is readable by other users (mode {mode:o}); the next open restricts it"
+        os.chmod(path, 0o700)
+        return f"restricted {path} to its owner (was {mode:o})"
+    return None
+
+
+def harden_file(path: Path, fix: bool = True) -> str | None:
+    if IS_WINDOWS or not path.exists():
+        return None
+    mode = stat.S_IMODE(path.stat().st_mode)
+    if mode & 0o077:
+        if not fix:
+            return f"{path} is readable by other users (mode {mode:o}); the next open restricts it"
+        os.chmod(path, 0o600)
+        return f"restricted {path} to its owner (was {mode:o})"
+    return None
+
+
+def find_program(name: str) -> str | None:
+    """A program from an absolute PATH entry. Never from the current directory,
+    which Windows (and a relative or empty PATH entry) would search first, so a
+    file planted in a cloned repository cannot run in its place. On Windows only
+    .exe files count."""
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if not os.path.isabs(directory):
+            continue
+        candidate = Path(directory) / (f"{name}.exe" if IS_WINDOWS else name)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def git_root(start: Path) -> Path | None:
+    for directory in (start, *start.parents):
+        if (directory / ".git").exists():
+            return directory
+    return None
+
+
+def ensure_not_committable(path: Path) -> None:
+    """Refuse to write credentials into a git work tree unless git ignores the path."""
+    root = git_root(path.parent)
+    if root is None:
+        return
+    git = find_program("git")
+    relative = path.relative_to(root).as_posix()
+    if git is None:
+        raise UserError(f"{path} is inside a git repository and git is unavailable to confirm it is ignored")
+    tracked = subprocess.run(
+        [git, "-C", str(root), "ls-files", "--error-unmatch", "--", relative],
+        capture_output=True,
+        check=False,
+    )
+    if tracked.returncode == 0:
+        raise UserError(f"{relative} is tracked by git. Choose another path; never commit storage state")
+    ignored = subprocess.run(
+        [git, "-C", str(root), "check-ignore", "-q", "--", relative], capture_output=True, check=False
+    )
+    if ignored.returncode != 0:
+        folder = path.parent.relative_to(root).as_posix()
+        rule = f"{folder}/" if folder != "." else path.name
+        raise UserError(
+            f"{relative} is not ignored by git. Add `{rule}` to {root / '.gitignore'} first "
+            "(storage state holds live credentials), or write it outside the repository"
+        )
+
+
+@contextlib.contextmanager
+def file_lock(path: Path, timeout: float = 90.0) -> Iterator[None]:
+    """An exclusive advisory lock shared by every command on one store."""
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise UserError("another playwright-sessions command is still running; try again") from None
+                time.sleep(0.1)
+        yield
+    finally:
+        os.close(fd)  # Closing the descriptor releases the lock on every platform.
+
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            return bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def port_open(port: int, timeout: float = 0.5) -> bool:
+    try:
+        with socket.create_connection((LOOPBACK, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+_NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def http_json(port: int, path: str, timeout: float = 2.0) -> Any:
+    """GET a DevTools HTTP endpoint on loopback, never through a proxy."""
+    try:
+        with _NO_PROXY.open(f"http://{LOOPBACK}:{port}{path}", timeout=timeout) as response:
+            return json.loads(response.read(4 * 1024 * 1024))
+    except (OSError, ValueError, urllib.error.URLError):
+        return None
+
+
+# --------------------------------------------------------------------------- DevTools protocol client
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+class CDPError(RuntimeError):
+    pass
+
+
+def _mask(data: bytes, key: bytes) -> bytes:
+    if not data:
+        return b""
+    repeated = (key * (len(data) // 4 + 1))[: len(data)]
+    return (int.from_bytes(data, "big") ^ int.from_bytes(repeated, "big")).to_bytes(len(data), "big")
+
+
+class CDP:
+    """A small synchronous Chrome DevTools Protocol client (RFC 6455 text frames)
+    for loopback endpoints only. Events that arrive while waiting are kept and
+    passed to `on_event`."""
+
+    MAX_MESSAGE = 256 * 1024 * 1024
+
+    def __init__(self, ws_url: str, timeout: float = 15.0) -> None:
+        parts = urllib.parse.urlsplit(ws_url)
+        if parts.scheme != "ws" or parts.hostname != LOOPBACK or not parts.port:
+            raise CDPError("only ws://127.0.0.1 DevTools endpoints are supported")
+        self.timeout = timeout
+        self.on_event: Callable[[dict[str, Any]], None] | None = None
+        self.events: list[dict[str, Any]] = []
+        self._buffer = b""
+        self._next_id = 0
+        self._sock = socket.create_connection((LOOPBACK, parts.port), timeout=timeout)
+        try:
+            self._handshake(parts.port, parts.path or "/")
+        except BaseException:
+            self._sock.close()
+            raise
+
+    def __enter__(self) -> CDP:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        with contextlib.suppress(OSError):
+            self._send_frame(0x8, struct.pack("!H", 1000))
+        self._sock.close()
+
+    def _handshake(self, port: int, path: str) -> None:
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        request = (
+            f"GET {path} HTTP/1.1\r\nHost: {LOOPBACK}:{port}\r\nUpgrade: websocket\r\n"
+            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self._sock.sendall(request.encode("ascii"))
+        while b"\r\n\r\n" not in self._buffer:
+            if len(self._buffer) > 65536:
+                raise CDPError("oversized handshake response")
+            self._buffer += self._recv()
+        head, _, self._buffer = self._buffer.partition(b"\r\n\r\n")
+        lines = head.decode("latin-1").split("\r\n")
+        if not lines[0].startswith("HTTP/1.1 101"):
+            raise CDPError(f"DevTools refused the connection: {lines[0]}")
+        headers = {
+            name.strip().lower(): value.strip() for name, _, value in (line.partition(":") for line in lines[1:])
+        }
+        # SHA-1 is what RFC 6455 prescribes for the handshake check; it protects nothing here.
+        digest = hashlib.sha1((key + WS_GUID).encode("ascii"), usedforsecurity=False).digest()
+        accept = base64.b64encode(digest).decode("ascii")
+        if headers.get("sec-websocket-accept") != accept:
+            raise CDPError("invalid WebSocket handshake from the DevTools endpoint")
+
+    def _recv(self) -> bytes:
+        chunk = self._sock.recv(1 << 16)
+        if not chunk:
+            raise CDPError("the browser closed the DevTools connection")
+        return chunk
+
+    def _read(self, size: int) -> bytes:
+        while len(self._buffer) < size:
+            self._buffer += self._recv()
+        data, self._buffer = self._buffer[:size], self._buffer[size:]
+        return data
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        header = bytearray([0x80 | opcode])
+        size = len(payload)
+        if size < 126:
+            header.append(0x80 | size)
+        elif size < 1 << 16:
+            header.append(0x80 | 126)
+            header += struct.pack("!H", size)
+        else:
+            header.append(0x80 | 127)
+            header += struct.pack("!Q", size)
+        key = os.urandom(4)
+        self._sock.sendall(bytes(header) + key + _mask(payload, key))
+
+    def _message(self) -> dict[str, Any]:
+        fragments: list[bytes] = []
+        total = 0
+        while True:
+            first, second = self._read(2)
+            opcode, size = first & 0x0F, second & 0x7F
+            if size == 126:
+                size = struct.unpack("!H", self._read(2))[0]
+            elif size == 127:
+                size = struct.unpack("!Q", self._read(8))[0]
+            key = self._read(4) if second & 0x80 else b""
+            total += size
+            if total > self.MAX_MESSAGE:
+                raise CDPError("DevTools message too large")
+            payload = self._read(size)
+            if key:
+                payload = _mask(payload, key)
+            if opcode == 0x8:
+                raise CDPError("the browser closed the DevTools connection")
+            if opcode == 0x9:
+                self._send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:
+                continue
+            if opcode not in (0x0, 0x1, 0x2):
+                raise CDPError(f"unexpected WebSocket opcode {opcode}")
+            fragments.append(payload)
+            if first & 0x80:
+                message = json.loads(b"".join(fragments).decode("utf-8"))
+                if not isinstance(message, dict):
+                    raise CDPError("unexpected DevTools message")
+                return message
+
+    def _next(self, deadline: float) -> dict[str, Any]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CDPError("timed out waiting for the browser")
+        self._sock.settimeout(remaining)
+        try:
+            return self._message()
+        except socket.timeout:
+            raise CDPError("timed out waiting for the browser") from None
+
+    def _event(self, message: dict[str, Any]) -> None:
+        self.events.append(message)
+        del self.events[:-200]
+        if self.on_event:
+            self.on_event(message)
+
+    def send(self, method: str, params: dict[str, Any] | None = None, session: str | None = None) -> int:
+        self._next_id += 1
+        message: dict[str, Any] = {"id": self._next_id, "method": method, "params": params or {}}
+        if session:
+            message["sessionId"] = session
+        self._send_frame(0x1, json.dumps(message).encode("utf-8"))
+        return self._next_id
+
+    def call(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        session: str | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        wanted = self.send(method, params, session)
+        deadline = time.monotonic() + (timeout or self.timeout)
+        while True:
+            message = self._next(deadline)
+            if message.get("id") == wanted:
+                if "error" in message:
+                    raise CDPError(f"{method}: {message['error'].get('message', 'failed')}")
+                result = message.get("result", {})
+                return result if isinstance(result, dict) else {}
+            if "method" in message:
+                self._event(message)
+
+    def wait_for(self, method: str, session: str | None = None, timeout: float | None = None) -> dict[str, Any]:
+        def matches(message: dict[str, Any]) -> bool:
+            return message.get("method") == method and (session is None or message.get("sessionId") == session)
+
+        for index, message in enumerate(self.events):
+            if matches(message):
+                del self.events[index]
+                return _params(message)
+        deadline = time.monotonic() + (timeout or self.timeout)
+        while True:
+            message = self._next(deadline)
+            if "method" not in message:
+                continue
+            if matches(message):
+                return _params(message)
+            self._event(message)
+
+
+def _params(message: dict[str, Any]) -> dict[str, Any]:
+    params = message.get("params")
+    return params if isinstance(params, dict) else {}
+
+
+READ_LOCAL_STORAGE = "JSON.stringify(Object.keys(localStorage).map(k => ({name: k, value: localStorage.getItem(k)})))"
+BLANK_PAGE = base64.b64encode(b"<!doctype html><title>playwright-sessions</title>").decode("ascii")
+
+
+@contextlib.contextmanager
+def blank_origin_page(cdp: CDP, origin: str) -> Iterator[str]:
+    """A background tab whose document is a blank page served locally at `origin`.
+
+    The navigation is answered from here (the Fetch domain), so nothing reaches
+    the network and no site code runs. Every other request from the tab fails.
+    Yields the flattened DevTools session id of the tab."""
+    # Hidden targets (Chrome 13x+) never show in the tab strip; older versions
+    # ignore the flag and open a background tab instead.
+    target = cdp.call("Target.createTarget", {"url": "about:blank", "hidden": True, "background": True})["targetId"]
+    previous = cdp.on_event
+    try:
+        session = cdp.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+
+        def answer(message: dict[str, Any]) -> None:
+            if message.get("sessionId") != session or message.get("method") != "Fetch.requestPaused":
+                return
+            params = message["params"]
+            request_url = params.get("request", {}).get("url", "")
+            if params.get("resourceType") == "Document" and origin_of(request_url) == origin:
+                cdp.send(
+                    "Fetch.fulfillRequest",
+                    {
+                        "requestId": params["requestId"],
+                        "responseCode": 200,
+                        "responseHeaders": [
+                            {"name": "Content-Type", "value": "text/html; charset=utf-8"},
+                            {"name": "Cache-Control", "value": "no-store"},
+                        ],
+                        "body": BLANK_PAGE,
+                    },
+                    session=session,
+                )
+            else:
+                cdp.send(
+                    "Fetch.failRequest",
+                    {"requestId": params["requestId"], "errorReason": "BlockedByClient"},
+                    session=session,
+                )
+
+        cdp.on_event = answer
+        cdp.call("Page.enable", session=session)
+        cdp.call("Network.enable", session=session)
+        cdp.call("Network.setBypassServiceWorker", {"bypass": True}, session=session)
+        cdp.call("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]}, session=session)
+        result = cdp.call("Page.navigate", {"url": origin + "/"}, session=session)
+        if result.get("errorText"):
+            raise CDPError(f"could not open a blank page at {origin}: {result['errorText']}")
+        cdp.wait_for("Page.loadEventFired", session=session)
+        yield session
+    finally:
+        cdp.on_event = previous
+        with contextlib.suppress(CDPError, OSError):
+            cdp.call("Target.closeTarget", {"targetId": target})
+
+
+def evaluate(cdp: CDP, session: str, expression: str) -> Any:
+    result = cdp.call("Runtime.evaluate", {"expression": expression, "returnByValue": True}, session=session)
+    if "exceptionDetails" in result:
+        raise CDPError("script failed in the blank origin page")
+    return result.get("result", {}).get("value")
+
+
+# --------------------------------------------------------------------------- browsers
+
+
+def platform_key() -> str:
+    """The CHANNELS key for this OS. Other Unix systems use the Linux names."""
+    if sys.platform == "darwin":
+        return "darwin"
+    if sys.platform == "win32":
+        return "win32"
+    return "linux"
+
+
+def channel_candidates(channel: str) -> list[Path]:
+    entries = CHANNELS[channel][platform_key()]
+    found: list[Path] = []
+    for entry in entries:
+        if platform_key() == "linux":
+            resolved = entry if os.path.isabs(entry) else find_program(entry)
+            if resolved:
+                found.append(Path(resolved))
+        elif platform_key() == "darwin":
+            found += [Path(root) / entry for root in ("/Applications", str(Path.home() / "Applications"))]
+        else:
+            for variable in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+                root = os.environ.get(variable)
+                if root:
+                    found.append(Path(root) / entry)
+    return [path for path in found if path.is_file() and os.access(path, os.X_OK)]
+
+
+def find_browser(channel: str | None, browser_path: str | None) -> tuple[str, Path]:
+    """(channel, executable). An explicit path wins, then the requested channel,
+    then the first installed browser in CHANNEL_ORDER."""
+    if browser_path:
+        path = Path(browser_path).expanduser()
+        if not (path.is_file() and os.access(path, os.X_OK)):
+            raise UserError(f"browser executable not found: {path}")
+        return channel or "custom", path
+    if channel:
+        if channel not in CHANNELS:
+            raise UserError(f"unknown channel {channel!r}; use one of: {', '.join(CHANNELS)}")
+        candidates = channel_candidates(channel)
+        if not candidates:
+            raise UserError(
+                f"{channel} is not installed here. Install it, choose another --channel, or pass --browser-path"
+            )
+        return channel, candidates[0]
+    for name in CHANNEL_ORDER:
+        candidates = channel_candidates(name)
+        if candidates:
+            return name, candidates[0]
+    raise UserError("no Chrome, Edge, Chromium or Brave found. Install Google Chrome, or pass --browser-path")
+
+
+def browser_warnings(path: Path) -> list[str]:
+    warnings = []
+    resolved = str(path.resolve())
+    if resolved.startswith("/snap/") or "/flatpak/" in resolved:
+        warnings.append(
+            "this browser is a Snap or Flatpak package; its sandbox may block the session directory. "
+            "If Chrome cannot start, install the .deb/.rpm build or set PLAYWRIGHT_SESSIONS_HOME "
+            "to a non-hidden folder in your home directory"
+        )
+    return warnings
+
+
+def display_problem(headless: bool) -> str | None:
+    if headless or platform_key() != "linux":
+        return None
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return "no display is available for a browser window here. Use --headless, or run in a desktop session"
+    return None
+
+
+# --------------------------------------------------------------------------- store and sessions
+
+
+def default_home() -> Path:
+    override = os.environ.get("PLAYWRIGHT_SESSIONS_HOME")
+    if override:
+        return Path(override).expanduser()
+    if IS_WINDOWS:
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        xdg = os.environ.get("XDG_DATA_HOME", "")
+        base = Path(xdg) if os.path.isabs(xdg) else Path.home() / ".local" / "share"
+    return base / "playwright-sessions"
+
+
+STORE_README = """This folder holds browser profiles managed by playwright-sessions.
+Each profile keeps live sign-ins: anyone who can read it can act as those accounts.
+Do not copy, share, sync, back up to shared places, or commit this folder.
+https://github.com/natanr123/playwright-sessions
+"""
+
+
+class Store:
+    def __init__(self, root: Path) -> None:
+        self.root = root.expanduser().absolute()
+        self.sessions = self.root / "sessions"
+        self.notes: list[str] = []
+
+    def exists(self) -> bool:
+        return self.sessions.is_dir()
+
+    def ensure(self) -> Store:
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.sessions.mkdir(mode=0o700, exist_ok=True)
+        for directory in (self.root, self.sessions):
+            note = harden_dir(directory)
+            if note:
+                self.notes.append(note)
+        guard = self.root / ".gitignore"
+        if not guard.exists():
+            write_private(guard, b"# Browser profiles with live sign-ins. Never commit them.\n*\n")
+        readme = self.root / "README.txt"
+        if not readme.exists():
+            write_private(readme, STORE_README.encode("utf-8"))
+        return self
+
+    @contextlib.contextmanager
+    def locked(self) -> Iterator[None]:
+        self.ensure()
+        with file_lock(self.root / ".lock"):
+            yield
+
+    def names(self) -> list[str]:
+        if not self.exists():
+            return []
+        return sorted(
+            entry.name
+            for entry in self.sessions.iterdir()
+            if NAME_PATTERN.fullmatch(entry.name) and (entry / "session.json").is_file()
+        )
+
+    def get(self, name: str) -> Session:
+        session = Session(self, name)
+        if not session.meta_path.is_file():
+            known = self.names()
+            close = difflib.get_close_matches(name, known, n=3)
+            hint = f" Did you mean: {', '.join(close)}?" if close else ""
+            listing = f" Existing sessions: {', '.join(known)}." if known else " There are no sessions yet."
+            raise UserError(f"no session named {name!r}.{hint}{listing} Create it with `create {name}`")
+        return session
+
+    def all(self) -> list[Session]:
+        return [Session(self, name) for name in self.names()]
+
+
+class Endpoint:
+    def __init__(self, port: int, path: str, browser: str) -> None:
+        self.port, self.path, self.browser = port, path, browser
+
+    @property
+    def http(self) -> str:
+        return f"http://{LOOPBACK}:{self.port}"
+
+    @property
+    def ws(self) -> str:
+        return f"ws://{LOOPBACK}:{self.port}{self.path}"
+
+
+class Session:
+    def __init__(self, store: Store, name: str) -> None:
+        self.store, self.name = store, name
+        self.dir = store.sessions / name
+        self.profile = self.dir / "profile"
+        self.meta_path = self.dir / "session.json"
+        self.runtime_path = self.dir / "runtime.json"
+        self.log_path = self.dir / "chrome.log"
+        self._meta: dict[str, Any] | None = None
+
+    @property
+    def meta(self) -> dict[str, Any]:
+        if self._meta is None:
+            value = read_json(self.meta_path)
+            if not isinstance(value, dict) or value.get("schema") != SCHEMA:
+                raise UserError(f"{self.meta_path} is not a playwright-sessions {SCHEMA} file")
+            self._meta = value
+        return self._meta
+
+    def save(self) -> None:
+        write_json(self.meta_path, self.meta)
+
+    def harden(self, fix: bool = True) -> list[str]:
+        notes = [harden_dir(self.dir, fix), harden_dir(self.profile, fix) if self.profile.is_dir() else None]
+        notes += [harden_file(path, fix) for path in (self.meta_path, self.runtime_path, self.log_path)]
+        return [note for note in notes if note]
+
+    # -- liveness. Each launch gets a fresh browser id in its DevTools path. The
+    # (port, path) pair comes from runtime.json, from Chrome's DevToolsActivePort
+    # (written only for --remote-debugging-port=0), or from the "DevTools
+    # listening on" line Chrome prints at startup into chrome.log. None of these
+    # is trusted alone: the endpoint is live only if the profile is held by a
+    # running browser AND the port answers with that same browser id.
+    def candidates(self) -> list[tuple[int, str]]:
+        found: list[tuple[int, str]] = []
+        with contextlib.suppress(UserError):
+            runtime = read_json(self.runtime_path)
+            if (
+                isinstance(runtime, dict)
+                and isinstance(runtime.get("port"), int)
+                and BROWSER_PATH_PATTERN.fullmatch(str(runtime.get("path", "")))
+            ):
+                found.append((runtime["port"], runtime["path"]))
+        with contextlib.suppress(OSError, UnicodeDecodeError, ValueError):
+            lines = (self.profile / "DevToolsActivePort").read_text(encoding="utf-8").split()
+            if len(lines) >= 2 and BROWSER_PATH_PATTERN.fullmatch(lines[1]):
+                found.append((int(lines[0]), lines[1]))
+        with contextlib.suppress(OSError):
+            with open(self.log_path, "rb") as log:
+                matches = DEVTOOLS_LINE.findall(log.read(256 * 1024))
+            if matches:
+                found.append((int(matches[-1][0]), matches[-1][1].decode("ascii")))
+        return [pair for pair in dict.fromkeys(found) if 0 < pair[0] < 65536]
+
+    def endpoint(self) -> Endpoint | None:
+        if not self.profile_in_use():
+            return None
+        for port, path in self.candidates():
+            version = http_json(port, "/json/version")
+            if isinstance(version, dict) and str(version.get("webSocketDebuggerUrl", "")).endswith(path):
+                return Endpoint(port, path, str(version.get("Browser", "")))
+        return None
+
+    def lock_owner(self) -> tuple[str, int] | None:
+        """(host, pid) from Chrome's SingletonLock symlink (POSIX)."""
+        try:
+            target = os.readlink(self.profile / "SingletonLock")
+        except OSError:
+            return None
+        host, _, pid = target.rpartition("-")
+        return (host, int(pid)) if pid.isdigit() else None
+
+    def profile_in_use(self) -> bool:
+        """Whether some Chrome process holds this profile, with or without DevTools."""
+        if IS_WINDOWS:
+            lock = self.profile / "lockfile"
+            if not lock.exists():
+                return False
+            try:
+                descriptor = os.open(str(lock), os.O_RDWR)
+            except PermissionError:
+                return True  # Chrome holds it open without sharing.
+            except OSError:
+                return False
+            os.close(descriptor)
+            return False
+        owner = self.lock_owner()
+        if owner is None:
+            return False
+        host, pid = owner
+        if host != socket.gethostname():
+            return True  # Held by another machine (a shared or synced folder); never steal it.
+        return pid_alive(pid)
+
+    def browser_pid(self) -> int | None:
+        if IS_WINDOWS:
+            runtime = read_json(self.runtime_path) or {}
+            pid = runtime.get("pid")
+            return pid if isinstance(pid, int) and pid_alive(pid) else None
+        owner = self.lock_owner()
+        if owner and owner[0] == socket.gethostname() and pid_alive(owner[1]):
+            return owner[1]
+        return None
+
+    def state(self) -> str:
+        if self.endpoint():
+            return "running"
+        return "busy" if self.profile_in_use() else "stopped"
+
+    def tabs(self, endpoint: Endpoint) -> list[dict[str, Any]]:
+        listing = http_json(endpoint.port, "/json/list") or []
+        return [
+            {"url": redact_url(str(tab.get("url", "")))}
+            for tab in listing
+            if isinstance(tab, dict) and tab.get("type") == "page"
+        ]
+
+    def summary(self, endpoint: Endpoint | None = None, with_tabs: bool = False) -> dict[str, Any]:
+        meta = self.meta
+        state = "running" if endpoint else ("busy" if self.profile_in_use() else "stopped")
+        out: dict[str, Any] = {"session": self.name, "status": state}
+        if endpoint:
+            runtime = read_json(self.runtime_path) or {}
+            out.update(
+                {"endpoint": endpoint.http, "headless": bool(runtime.get("headless")), "browser": endpoint.browser}
+            )
+        for key in ("purpose", "account", "port", "last_opened"):
+            if meta.get(key) not in (None, ""):
+                out["pinned_port" if key == "port" else key] = meta[key]
+        if endpoint and with_tabs:
+            out["tabs"] = self.tabs(endpoint)
+        if state == "busy":
+            out["note"] = (
+                "the profile is open in a browser without a DevTools endpoint (started by hand, or still shutting down)"
+            )
+        return out
+
+
+def session_holding_port(store: Store, port: int) -> Session | None:
+    for session in store.all():
+        endpoint = session.endpoint()
+        if endpoint and endpoint.port == port:
+            return session
+    return None
+
+
+# --------------------------------------------------------------------------- launching and stopping
+
+
+def launch(session: Session, port: int, headless: bool, url: str, extra: list[str], timeout: float) -> Endpoint:
+    meta = session.meta
+    channel, executable = find_browser(meta.get("channel"), meta.get("browser_path"))
+    problem = display_problem(headless)
+    if problem:
+        raise UserError(problem)
+    if platform_key() == "linux" and hasattr(os, "geteuid") and os.geteuid() == 0 and "--no-sandbox" not in extra:
+        raise UserError(
+            "Chrome does not run as root with its sandbox. Run as a regular user "
+            "(recommended), or pass --chrome-arg=--no-sandbox if you accept the risk"
+        )
+    session.profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+    session.harden()
+    for stale in (session.profile / "DevToolsActivePort", session.runtime_path):
+        with contextlib.suppress(FileNotFoundError):
+            stale.unlink()  # left by an earlier launch; no browser holds this profile now
+    args = [
+        str(executable),
+        f"--user-data-dir={session.profile}",
+        f"--remote-debugging-port={port}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-search-engine-choice-screen",
+        *extra,
+    ]
+    if headless:
+        args.append("--headless=new")
+    args += ["--", url]
+    log = os.fdopen(os.open(str(session.log_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb")
+    try:
+        options: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": log,
+            "stderr": log,
+            "cwd": str(session.dir),
+            "close_fds": True,
+        }
+        if IS_WINDOWS:
+            options["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        else:
+            options["start_new_session"] = True  # outlive this command and the agent's shell
+        process = subprocess.Popen(args, **options)
+    finally:
+        log.close()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        endpoint = session.endpoint()
+        if endpoint:
+            write_json(
+                session.runtime_path,
+                {
+                    "pid": process.pid,
+                    "port": endpoint.port,
+                    "path": endpoint.path,
+                    "headless": headless,
+                    "started": now_iso(),
+                    "channel": channel,
+                    "executable": str(executable),
+                },
+            )
+            meta.update({"channel": channel, "last_opened": now_iso()})
+            session.save()
+            return endpoint
+        if process.poll() is not None and not session.profile_in_use():
+            raise UserError(
+                f"the browser exited during startup (code {process.returncode}). "
+                f"Last lines of {session.log_path}:\n{log_tail(session.log_path)}"
+            )
+        time.sleep(0.2)
+    raise UserError(f"the browser did not open its DevTools endpoint within {timeout:.0f}s. See {session.log_path}")
+
+
+def log_tail(path: Path, lines: int = 12) -> str:
+    try:
+        text = path.read_bytes()[-4000:].decode("utf-8", errors="replace")
+    except OSError:
+        return "(no log)"
+    return "\n".join(text.strip().splitlines()[-lines:]) or "(empty log)"
+
+
+def stop(session: Session, timeout: float, force: bool) -> dict[str, Any]:
+    endpoint = session.endpoint()
+    if endpoint is None:
+        if session.profile_in_use():
+            raise UserError(
+                f"{session.name} is open in a browser that playwright-sessions did not start "
+                "(no DevTools endpoint). Close that window yourself"
+            )
+        with contextlib.suppress(FileNotFoundError):
+            session.runtime_path.unlink()
+        return {"session": session.name, "stopped": False, "note": "it was not running"}
+    pid = session.browser_pid()
+    method = "Browser.close"
+    try:
+        with CDP(endpoint.ws, timeout=5) as cdp:
+            cdp.call("Browser.close")
+    except (CDPError, OSError):
+        pass  # It may close before answering. The wait below decides.
+    if not wait_stopped(session, timeout):
+        if pid is None:
+            raise UserError(f"{session.name} did not stop within {timeout:.0f}s and its process is unknown")
+        method = "terminate"
+        terminate(pid, hard=False)
+        if not wait_stopped(session, 10):
+            if not force:
+                raise UserError(f"{session.name} (pid {pid}) did not stop. Retry with --force to kill it")
+            method = "kill"
+            terminate(pid, hard=True)
+            if not wait_stopped(session, 10):
+                raise UserError(f"{session.name} (pid {pid}) is still running")
+    with contextlib.suppress(FileNotFoundError):
+        session.runtime_path.unlink()
+    return {"session": session.name, "stopped": True, "method": method}
+
+
+def wait_stopped(session: Session, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not session.profile_in_use():
+            return True
+        time.sleep(0.2)
+    return not session.profile_in_use()
+
+
+def terminate(pid: int, hard: bool) -> None:
+    if IS_WINDOWS:
+        taskkill = Path(os.environ.get("SYSTEMROOT") or r"C:\Windows") / "System32" / "taskkill.exe"
+        command = [str(taskkill), "/PID", str(pid), "/T"] + (["/F"] if hard else [])
+        subprocess.run(command, capture_output=True, check=False)
+        return
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL if hard else signal.SIGTERM)
+
+
+# --------------------------------------------------------------------------- storage state
+
+
+def cookie_matches(cookie_domain: str, hosts: set[str]) -> bool:
+    domain = cookie_domain.lstrip(".").lower()
+    return any(host == domain or host.endswith("." + domain) or domain.endswith("." + host) for host in hosts)
+
+
+def to_playwright_cookie(cookie: dict[str, Any]) -> dict[str, Any]:
+    expires = cookie.get("expires", -1)
+    return {
+        "name": cookie["name"],
+        "value": cookie["value"],
+        "domain": cookie["domain"],
+        "path": cookie.get("path", "/"),
+        "expires": -1 if cookie.get("session") or not isinstance(expires, (int, float)) or expires <= 0 else expires,
+        "httpOnly": bool(cookie.get("httpOnly")),
+        "secure": bool(cookie.get("secure")),
+        "sameSite": cookie.get("sameSite") if cookie.get("sameSite") in ("Strict", "Lax", "None") else "Lax",
+    }
+
+
+def to_cdp_cookie(cookie: dict[str, Any]) -> dict[str, Any] | None:
+    if not all(isinstance(cookie.get(key), str) for key in ("name", "value", "domain")):
+        return None
+    out: dict[str, Any] = {
+        "name": cookie["name"],
+        "value": cookie["value"],
+        "domain": cookie["domain"],
+        "path": cookie.get("path") if isinstance(cookie.get("path"), str) else "/",
+        "secure": bool(cookie.get("secure")),
+        "httpOnly": bool(cookie.get("httpOnly")),
+    }
+    if cookie.get("sameSite") in ("Strict", "Lax", "None"):
+        out["sameSite"] = cookie["sameSite"]
+    expires = cookie.get("expires")
+    if isinstance(expires, (int, float)) and expires > 0:
+        out["expires"] = expires
+    return out
+
+
+def cookie_overview(cookies: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Per-domain counts and expiry. Never values."""
+    domains: dict[str, dict[str, Any]] = {}
+    for cookie in cookies:
+        entry = domains.setdefault(cookie["domain"], {"domain": cookie["domain"], "cookies": 0, "names": []})
+        entry["cookies"] += 1
+        if len(entry["names"]) < 12:
+            entry["names"].append(cookie["name"])
+        expires = cookie.get("expires", -1)
+        if isinstance(expires, (int, float)) and expires > 0:
+            stamp = datetime.datetime.fromtimestamp(expires, datetime.timezone.utc).date().isoformat()
+            entry["expires_last"] = max(entry.get("expires_last", stamp), stamp)
+        else:
+            entry["session_cookies"] = entry.get("session_cookies", 0) + 1
+    return sorted(domains.values(), key=lambda item: item["domain"].lstrip("."))
+
+
+def running_endpoint(session: Session) -> Endpoint:
+    endpoint = session.endpoint()
+    if endpoint is None:
+        raise UserError(f"{session.name} is not running. Start it first with `open {session.name}`")
+    return endpoint
+
+
+# --------------------------------------------------------------------------- commands
+
+
+def emit(value: Any) -> None:
+    print(json.dumps(value, indent=2, ensure_ascii=False))
+
+
+def store_of(args: argparse.Namespace) -> Store:
+    return Store(args.home or default_home())
+
+
+def cmd_list(args: argparse.Namespace) -> None:
+    store = store_of(args)
+    sessions = []
+    for session in store.all():
+        try:
+            sessions.append(session.summary(session.endpoint()))
+        except UserError as error:
+            sessions.append({"session": session.name, "status": "unreadable", "note": str(error)})
+    emit({"home": str(store.root), "sessions": sessions})
+
+
+def cmd_create(args: argparse.Namespace) -> None:
+    store = store_of(args)
+    warnings = check_flags(args.chrome_arg)
+    channel, executable = find_browser(args.channel, args.browser_path)
+    warnings += browser_warnings(executable)
+    with store.locked():
+        session = Session(store, args.name)
+        if session.dir.exists():
+            raise UserError(f"session {args.name!r} already exists")
+        session.dir.mkdir(mode=0o700)
+        session.profile.mkdir(mode=0o700)
+        root = git_root(Path.cwd())
+        session._meta = {
+            "schema": SCHEMA,
+            "name": args.name,
+            "purpose": args.purpose or "",
+            "account": args.account or "",
+            "created": now_iso(),
+            "last_opened": None,
+            "channel": channel,
+            "browser_path": args.browser_path and str(Path(args.browser_path).expanduser().absolute()),
+            "port": args.port,
+            "headless": bool(args.headless),
+            "chrome_args": args.chrome_arg,
+            "project": str(root or Path.cwd()),
+        }
+        session.save()
+    out = {"created": args.name, "directory": str(session.dir), "browser": str(executable), "channel": channel}
+    if warnings or store.notes:
+        out["warnings"] = warnings + store.notes
+    out["next"] = f"open {args.name} <sign-in URL>, then let the person sign in in that window"
+    emit(out)
+
+
+def cmd_open(args: argparse.Namespace) -> None:
+    store = store_of(args)
+    with store.locked():
+        session = store.get(args.name)
+        meta = session.meta
+        extra = list(meta.get("chrome_args") or []) + list(args.chrome_arg)
+        warnings = check_flags(extra) + session.harden() + store.notes
+        endpoint = session.endpoint()
+        if endpoint:
+            if args.port and args.port != endpoint.port:
+                raise UserError(
+                    f"{session.name} is running on port {endpoint.port}. Stop it first to move it to port {args.port}"
+                )
+            runtime = read_json(session.runtime_path) or {}
+            if args.headless is not None and bool(runtime.get("headless")) != args.headless:
+                warnings.append(
+                    f"kept the running browser ({'headless' if runtime.get('headless') else 'headed'}); "
+                    "stop it first to change the mode"
+                )
+            if args.url != "about:blank":
+                with CDP(endpoint.ws) as cdp:
+                    cdp.call("Target.createTarget", {"url": args.url})
+            out = session.summary(endpoint, with_tabs=True)
+            out["reused"] = True
+        else:
+            if session.profile_in_use():
+                raise UserError(
+                    f"{session.name}'s profile is open in another browser process without a "
+                    "DevTools endpoint. Close that window, then open the session again"
+                )
+            port = args.port if args.port is not None else (meta.get("port") or 0)
+            if port:
+                holder = session_holding_port(store, port)
+                if holder is not None:
+                    if not args.replace:
+                        raise UserError(
+                            f"port {port} is used by session {holder.name!r}. "
+                            f"Stop it, or pass --replace to stop it and open {session.name} there"
+                        )
+                    warnings.append(f"stopped {holder.name} to free port {port}")
+                    stop(holder, timeout=20, force=False)
+                elif port_open(port):
+                    raise UserError(f"port {port} is used by another program. Choose another --port or 'auto'")
+            headless = meta.get("headless", False) if args.headless is None else args.headless
+            executable = find_browser(meta.get("channel"), meta.get("browser_path"))[1]
+            warnings += browser_warnings(executable)
+            endpoint = launch(session, port, headless, args.url, extra, args.timeout)
+            out = session.summary(endpoint, with_tabs=True)
+            out["reused"] = False
+        out["verify"] = (
+            f"confirm on the page that the signed-in identity is {meta['account']!r} before acting"
+            if meta.get("account")
+            else "no account recorded: read on the page who is signed in (or let the person sign in), "
+            f"then record it with `set {session.name} --account ...`"
+        )
+        if warnings:
+            out["warnings"] = warnings
+    emit(out)
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    store = store_of(args)
+    if args.name:
+        session = store.get(args.name)
+        out = session.summary(session.endpoint(), with_tabs=True)
+        runtime = read_json(session.runtime_path) or {}
+        if out["status"] == "running" and runtime.get("pid"):
+            out["pid"] = runtime["pid"]
+        emit(out)
+        return
+    running = []
+    for session in store.all():
+        endpoint = session.endpoint()
+        if endpoint:
+            running.append(session.summary(endpoint, with_tabs=True))
+    emit({"home": str(store.root), "running": running})
+
+
+def cmd_stop(args: argparse.Namespace) -> None:
+    store = store_of(args)
+    if bool(args.name) == bool(args.all):
+        raise UserError("name one session, or pass --all")
+    with store.locked():
+        sessions = [store.get(args.name)] if args.name else [s for s in store.all() if s.endpoint()]
+        emit({"results": [stop(session, args.timeout, args.force) for session in sessions]})
+
+
+def cmd_set(args: argparse.Namespace) -> None:
+    store = store_of(args)
+    with store.locked():
+        session = store.get(args.name)
+        meta = session.meta
+        changed = []
+        for key in ("purpose", "account"):
+            value = getattr(args, key)
+            if value is not None:
+                meta[key] = value
+                changed.append(key)
+        if args.port is not None:
+            meta["port"] = args.port or None
+            changed.append("port")
+        if args.headless is not None:
+            meta["headless"] = args.headless
+            changed.append("headless")
+        if args.channel or args.browser_path:
+            channel, executable = find_browser(args.channel, args.browser_path)
+            meta["channel"] = channel
+            meta["browser_path"] = args.browser_path and str(executable.absolute())
+            changed.append("browser")
+        if args.clear_chrome_args or args.chrome_arg:
+            check_flags(args.chrome_arg)
+            meta["chrome_args"] = list(args.chrome_arg)
+            changed.append("chrome_args")
+        if not changed:
+            raise UserError("nothing to change")
+        session.save()
+    emit(
+        {
+            "session": session.name,
+            "changed": changed,
+            "applies": "the next time the session starts"
+            if any(key in changed for key in ("port", "headless", "browser", "chrome_args"))
+            else "now",
+        }
+    )
+
+
+def cmd_remove(args: argparse.Namespace) -> None:
+    store = store_of(args)
+    if not args.yes:
+        raise UserError("removing a session deletes its sign-ins for good. Confirm with the person, then pass --yes")
+    with store.locked():
+        session = store.get(args.name)
+        if session.profile_in_use():
+            raise UserError(f"{session.name} is running. Stop it first")
+        target = session.dir
+        if target.is_symlink() or target.resolve().parent != store.sessions.resolve():
+            raise UserError(f"refusing to delete {target}: it is not a session folder of this store")
+
+        def retry_writable(function: Callable[[str], object], path: str, _error: object) -> None:
+            os.chmod(path, stat.S_IWRITE)  # Windows: read-only files in the profile
+            function(path)
+
+        # On Windows, helper processes of a browser that just closed can hold
+        # profile files open for a moment; retry for a few seconds.
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                if sys.version_info >= (3, 12):
+                    shutil.rmtree(target, onexc=retry_writable)
+                else:
+                    shutil.rmtree(target, onerror=retry_writable)
+                break
+            except PermissionError:
+                if not IS_WINDOWS or time.monotonic() > deadline:
+                    raise
+                time.sleep(0.5)
+    emit({"removed": args.name})
+
+
+def cmd_inspect(args: argparse.Namespace) -> None:
+    store = store_of(args)
+    session = store.get(args.name)
+    endpoint = running_endpoint(session)
+    with CDP(endpoint.ws) as cdp:
+        cookies = cdp.call("Storage.getCookies").get("cookies", [])
+    if args.domain:
+        cookies = [c for c in cookies if cookie_matches(c.get("domain", ""), {args.domain.lower()})]
+    emit(
+        {
+            "session": session.name,
+            "cookies": len(cookies),
+            "domains": cookie_overview(cookies),
+            "note": "names and expiry only; values are never printed",
+        }
+    )
+
+
+def default_state_path(session: Session) -> Path:
+    return session.dir / "state.json"
+
+
+def cmd_export_state(args: argparse.Namespace) -> None:
+    store = store_of(args)
+    session = store.get(args.name)
+    endpoint = running_endpoint(session)
+    out_path = Path(args.out).expanduser().absolute() if args.out else default_state_path(session)
+    if out_path.exists() and not args.force and args.out:
+        raise UserError(f"{out_path} exists. Pass --force to replace it")
+    if not out_path.parent.is_dir():
+        raise UserError(f"folder {out_path.parent} does not exist")
+    ensure_not_committable(out_path)
+    origins = list(dict.fromkeys(args.origin))
+    with CDP(endpoint.ws) as cdp:
+        if not origins:
+            targets = cdp.call("Target.getTargets").get("targetInfos", [])
+            origins = list(
+                dict.fromkeys(o for o in (origin_of(t.get("url", "")) for t in targets if t.get("type") == "page") if o)
+            )
+        every = cdp.call("Storage.getCookies").get("cookies", [])
+        cookies = [c for c in every if not c.get("partitionKey")]
+        partitioned = len(every) - len(cookies)
+        if not args.all_cookies:
+            hosts = {urllib.parse.urlsplit(o).hostname or "" for o in origins}
+            if not hosts:
+                raise UserError(
+                    "no origin to export. Pass --origin https://the.site (repeatable), "
+                    "open the site in the session, or pass --all-cookies"
+                )
+            cookies = [c for c in cookies if cookie_matches(c.get("domain", ""), hosts)]
+        states = []
+        for origin in origins:
+            with blank_origin_page(cdp, origin) as page:
+                items = json.loads(evaluate(cdp, page, READ_LOCAL_STORAGE))
+            if items:
+                states.append({"origin": origin, "localStorage": items})
+    state = {"cookies": [to_playwright_cookie(c) for c in cookies], "origins": states}
+    write_json(out_path, state)
+    out: dict[str, Any] = {
+        "session": session.name,
+        "path": str(out_path),
+        "cookies": len(state["cookies"]),
+        "domains": sorted({c["domain"] for c in state["cookies"]}),
+        "origins": [{"origin": s["origin"], "localStorage_keys": len(s["localStorage"])} for s in states],
+        "note": "this file holds live credentials: keep it private, out of git and out of the chat",
+    }
+    if partitioned:
+        out["skipped_partitioned_cookies"] = partitioned
+    expiring = [c["expires"] for c in state["cookies"] if c["expires"] > 0]
+    if expiring:
+        out["first_cookie_expiry"] = (
+            datetime.datetime.fromtimestamp(min(expiring), datetime.timezone.utc).replace(microsecond=0).isoformat()
+        )
+    emit(out)
+
+
+def cmd_import_state(args: argparse.Namespace) -> None:
+    store = store_of(args)
+    session = store.get(args.name)
+    endpoint = running_endpoint(session)
+    source = Path(args.file).expanduser()
+    state = read_json(source)
+    if (
+        not isinstance(state, dict)
+        or not isinstance(state.get("cookies", []), list)
+        or not isinstance(state.get("origins", []), list)
+    ):
+        raise UserError(f"{source} is not a Playwright storage state file")
+    warnings = []
+    if not IS_WINDOWS and stat.S_IMODE(source.stat().st_mode) & 0o077:
+        warnings.append(f"{source} is readable by other users; restrict it with chmod 600")
+    wanted = set(args.origin)
+    cookies = [c for c in (to_cdp_cookie(c) for c in state.get("cookies", []) if isinstance(c, dict)) if c]
+    if wanted:
+        hosts = {urllib.parse.urlsplit(o).hostname or "" for o in wanted}
+        cookies = [c for c in cookies if cookie_matches(c["domain"], hosts)]
+    origins = []
+    for entry in state.get("origins", []):
+        origin = origin_of(entry.get("origin", "")) if isinstance(entry, dict) else None
+        items = entry.get("localStorage") if origin else None
+        if origin and isinstance(items, list) and (not wanted or origin in wanted):
+            pairs = [
+                [i["name"], i["value"]]
+                for i in items
+                if isinstance(i, dict) and isinstance(i.get("name"), str) and isinstance(i.get("value"), str)
+            ]
+            origins.append((origin, pairs))
+    with CDP(endpoint.ws) as cdp:
+        if cookies:
+            cdp.call("Storage.setCookies", {"cookies": cookies})
+        for origin, pairs in origins:
+            with blank_origin_page(cdp, origin) as page:
+                evaluate(
+                    cdp,
+                    page,
+                    f"(() => {{ for (const [k, v] of {json.dumps(pairs)}) "
+                    "localStorage.setItem(k, v); return true; })()",
+                )
+    out: dict[str, Any] = {
+        "session": session.name,
+        "cookies": len(cookies),
+        "origins": [{"origin": o, "localStorage_keys": len(p)} for o, p in origins],
+        "next": "reload open tabs of these sites to use the imported state",
+    }
+    if warnings:
+        out["warnings"] = warnings
+    emit(out)
+
+
+def other_users() -> int:
+    """How many other regular user accounts have processes here (POSIX)."""
+    me = os.geteuid() if hasattr(os, "geteuid") else -1
+    uids: set[int] = set()
+    if Path("/proc/self/status").exists():
+        for entry in Path("/proc").iterdir():
+            if entry.name.isdigit():
+                with contextlib.suppress(OSError, ValueError, IndexError):
+                    for line in (entry / "status").read_text().splitlines():
+                        if line.startswith("Uid:"):
+                            uids.add(int(line.split()[1]))
+                            break
+        floor = 1000
+    elif sys.platform == "darwin" and Path("/bin/ps").is_file():
+        listing = subprocess.run(["/bin/ps", "-axo", "uid="], capture_output=True, text=True, check=False).stdout
+        uids = {int(value) for value in listing.split() if value.isdigit()}
+        floor = 501
+    else:
+        return 0
+    return len({uid for uid in uids if uid >= floor and uid not in (me, 65534)})
+
+
+def cookie_encryption(profile: Path) -> str | None:
+    """Linux only: which key protects this profile's cookies, from the 3-byte
+    version prefix of stored values (the values themselves are not read)."""
+    if platform_key() != "linux":
+        return None
+    try:
+        import sqlite3
+    except ImportError:
+        return None
+    for candidate in (profile / "Default" / "Network" / "Cookies", profile / "Default" / "Cookies"):
+        if candidate.exists():
+            try:
+                uri = f"{candidate.as_uri()}?mode=ro&immutable=1"
+                with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
+                    rows = db.execute("SELECT DISTINCT substr(encrypted_value, 1, 3) FROM cookies LIMIT 5").fetchall()
+            except sqlite3.Error:
+                return None
+            prefixes = {bytes(row[0]) for row in rows if row[0]}
+            if b"v11" in prefixes:
+                return "keyring"
+            if b"v10" in prefixes:
+                return "basic"
+            return None
+    return None
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """Report problems; exit status 1 when a check fails."""
+    store = store_of(args)
+    checks: list[dict[str, Any]] = []
+
+    def check(name: str, status: str, detail: str) -> None:
+        checks.append({"check": name, "status": status, "detail": detail})
+
+    check("python", "ok" if sys.version_info >= (3, 9) else "fail", sys.version.split()[0])
+    try:
+        channel, executable = find_browser(None, None)
+        check("browser", "ok", f"{channel}: {executable}")
+        for warning in browser_warnings(executable):
+            check("browser sandbox", "warn", warning)
+    except UserError as error:
+        check("browser", "fail", str(error))
+    problem = display_problem(False)
+    check("display", "warn" if problem else "ok", problem or "headed windows can open")
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        check("user", "warn", "running as root: Chrome needs --no-sandbox, which weakens isolation")
+    root = git_root(store.root)
+    if root:
+        check(
+            "store location",
+            "warn",
+            f"{store.root} is inside the git repository {root}. It is ignored by a "
+            "nested .gitignore, but search tools, IDEs, backups and Docker build "
+            "contexts can still read it. Prefer the default location",
+        )
+    else:
+        check("store location", "ok", str(store.root))
+    if store.exists():
+        try:
+            notes = [
+                note for note in (harden_dir(store.root, fix=False), harden_dir(store.sessions, fix=False)) if note
+            ]
+            check("store permissions", "warn" if notes else "ok", "; ".join(notes) or "private to the current user")
+        except UserError as error:
+            check("store permissions", "fail", str(error))
+    others = other_users()
+    if others:
+        check(
+            "shared machine",
+            "warn",
+            f"{others} other user account(s) run processes here. Any local process "
+            "can drive a running session through its DevTools port: stop sessions "
+            "when not in use, and avoid signed-in sessions on shared machines",
+        )
+    for name, command in (("playwright-cli", "playwright-cli"), ("node", "node")):
+        found = shutil.which(command)
+        check(name, "ok" if found else "info", found or "not found on PATH")
+    proxies = [v for v in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy") if os.environ.get(v)]
+    if proxies:
+        check(
+            "proxy",
+            "info",
+            f"{', '.join(proxies)} set. This tool bypasses proxies for 127.0.0.1; make sure "
+            "your Playwright client does too (NO_PROXY=127.0.0.1)",
+        )
+    sessions = []
+    for session in store.all():
+        try:
+            entry = {"session": session.name, "status": session.state()}
+            warnings = session.harden(fix=False)
+            encryption = cookie_encryption(session.profile)
+            if encryption:
+                entry["cookie_encryption"] = encryption
+                if encryption == "basic":
+                    warnings.append(
+                        "cookies use Chrome's fixed fallback key (no OS keyring): anyone who can "
+                        "read the profile can read them"
+                    )
+            if warnings:
+                entry["warning"] = "; ".join(warnings)
+            sessions.append(entry)
+        except UserError as error:
+            sessions.append({"session": session.name, "status": "unreadable", "note": str(error)})
+    worst = (
+        "fail"
+        if any(c["status"] == "fail" for c in checks)
+        else "warn"
+        if any(c["status"] == "warn" for c in checks)
+        else "ok"
+    )
+    emit({"version": VERSION, "result": worst, "checks": checks, "sessions": sessions})
+    return 1 if worst == "fail" else 0
+
+
+# --------------------------------------------------------------------------- argument parsing
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="sessions.py",
+        description="Named, persistent and isolated Chrome sessions for Playwright and coding agents.",
+        epilog="Docs: https://github.com/natanr123/playwright-sessions",
+    )
+    parser.add_argument("--version", action="version", version=f"playwright-sessions {VERSION}")
+    parser.add_argument(
+        "--home", type=Path, help="session store (default: $PLAYWRIGHT_SESSIONS_HOME, else the per-user data folder)"
+    )
+    commands = parser.add_subparsers(dest="command", metavar="<command>", required=True)
+
+    def add(name: str, handler: Callable[[argparse.Namespace], int | None], help_text: str) -> argparse.ArgumentParser:
+        command = commands.add_parser(name, help=help_text, description=help_text)
+        command.set_defaults(handler=handler)
+        return command
+
+    def browser_options(command: argparse.ArgumentParser) -> None:
+        command.add_argument("--channel", choices=sorted(CHANNELS), help="browser to use (default: first found)")
+        command.add_argument("--browser-path", help="explicit browser executable")
+
+    def chrome_args(command: argparse.ArgumentParser) -> None:
+        command.add_argument(
+            "--chrome-arg",
+            action="append",
+            default=[],
+            metavar="--SWITCH[=VALUE]",
+            help="extra Chrome switch, repeatable; write it as --chrome-arg=--lang=de",
+        )
+
+    def headless(command: argparse.ArgumentParser) -> None:
+        group = command.add_mutually_exclusive_group()
+        group.add_argument("--headless", dest="headless", action="store_true", default=None, help="no window")
+        group.add_argument("--headed", dest="headless", action="store_false", help="a visible window")
+
+    add("list", cmd_list, "list sessions and whether each is running")
+
+    command = add("create", cmd_create, "create a session (an empty profile); sign in after opening it")
+    command.add_argument("name", type=session_name)
+    command.add_argument("--purpose", help="what the session is for, e.g. 'GitHub work account'")
+    command.add_argument("--account", help="the identity to verify on the page, e.g. 'github.com: @octocat'")
+    command.add_argument("--port", type=port_number, help="pin a DevTools port (default: a free port each start)")
+    browser_options(command)
+    chrome_args(command)
+    command.add_argument("--headless", action="store_true", help="start without a window by default")
+
+    command = add("open", cmd_open, "start a session's browser, or reuse it if running; prints its endpoint")
+    command.add_argument("name", type=session_name)
+    command.add_argument("url", nargs="?", default="about:blank", type=http_url, help="page to open")
+    command.add_argument("--port", type=port_or_auto, help="DevTools port, or 'auto' (default: pinned or auto)")
+    command.add_argument("--replace", action="store_true", help="stop the session that holds --port first")
+    command.add_argument("--timeout", type=float, default=30.0, help="seconds to wait for the browser")
+    headless(command)
+    chrome_args(command)
+
+    command = add("status", cmd_status, "show one session in detail, or every running session")
+    command.add_argument("name", nargs="?", type=session_name)
+
+    command = add("stop", cmd_stop, "close a session's browser gracefully (only browsers of this store)")
+    command.add_argument("name", nargs="?", type=session_name)
+    command.add_argument("--all", action="store_true", help="stop every running session of this store")
+    command.add_argument("--force", action="store_true", help="kill the browser if it ignores the close request")
+    command.add_argument("--timeout", type=float, default=20.0, help="seconds to wait for a clean exit")
+
+    command = add("set", cmd_set, "change a session's notes or launch settings")
+    command.add_argument("name", type=session_name)
+    command.add_argument("--purpose")
+    command.add_argument("--account", help="identity verified on the page; '' clears it")
+    command.add_argument("--port", type=port_or_auto, help="pin a port, or 'auto' to unpin")
+    browser_options(command)
+    chrome_args(command)
+    command.add_argument("--clear-chrome-args", action="store_true")
+    headless(command)
+
+    command = add("remove", cmd_remove, "delete a session and its sign-ins (asks for --yes)")
+    command.add_argument("name", type=session_name)
+    command.add_argument("--yes", action="store_true", help="confirm deletion")
+
+    command = add("inspect", cmd_inspect, "cookie domains, names and expiry of a running session (no values)")
+    command.add_argument("name", type=session_name)
+    command.add_argument("--domain", help="only cookies for this domain")
+
+    command = add(
+        "export-state",
+        cmd_export_state,
+        "save a running session's cookies and localStorage as a Playwright storage state file",
+    )
+    command.add_argument("name", type=session_name)
+    command.add_argument(
+        "--origin",
+        action="append",
+        default=[],
+        type=web_origin,
+        help="site whose cookies and localStorage to save, repeatable (default: open tabs)",
+    )
+    command.add_argument("--all-cookies", action="store_true", help="save every cookie in the profile")
+    command.add_argument("--out", help="file to write (default: state.json in the session folder)")
+    command.add_argument("--force", action="store_true", help="replace an existing --out file")
+
+    command = add("import-state", cmd_import_state, "load a Playwright storage state file into a running session")
+    command.add_argument("name", type=session_name)
+    command.add_argument("file")
+    command.add_argument(
+        "--origin", action="append", default=[], type=web_origin, help="only import this site, repeatable"
+    )
+
+    add("doctor", cmd_doctor, "check the browser, store permissions and security warnings")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        status = args.handler(args)
+    except UserError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    except CDPError as error:
+        print(f"error: DevTools: {error}", file=sys.stderr)
+        return 1
+    except OSError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return status if isinstance(status, int) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
