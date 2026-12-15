@@ -6,11 +6,20 @@ Start with `sessions.py doctor` and `sessions.py status <name>`. A failed start 
 
 - **"no display is available".** On Linux without `DISPLAY` or `WAYLAND_DISPLAY`, use `--headless`, or run the agent inside the desktop session.
 - **"Chrome does not run as root with its sandbox".** Run as a regular user. In a throwaway container you may pass `--chrome-arg=--no-sandbox`, accepting the weaker isolation.
-- **The browser exits at once from a Snap or Flatpak.** Their sandboxes block hidden folders such as `~/.local/share`. Install the `.deb`/`.rpm` Chrome, or set `PLAYWRIGHT_SESSIONS_HOME` to a visible folder in your home directory.
+- **The browser exits at once from a Snap or Flatpak.** Their sandboxes reach only some folders. Snap, for example, blocks hidden folders directly in your home folder (`~/.playwright-sessions`) and most folders outside it. Install the `.deb`/`.rpm` Chrome, or keep sessions in a project inside your home folder.
 - **`busy`.** A browser without a DevTools endpoint holds the profile, such as a window the person opened by hand. Ask them to close it; on macOS, quit Chrome with Cmd+Q, because closing the window leaves the app running. A browser that is still shutting down shows `busy` for a few seconds.
 - **"port … is used by another program".** Choose another `--port`, or `auto`.
 - **"did not stop".** The browser ignored the close request and SIGTERM. Retry with `stop <name> --force` to kill it. Chrome may then offer to restore pages on the next start.
 - **"The profile was created by a newer version".** A session opened once with a newer channel (Beta, Dev, Canary) cannot go back. Keep each session on one channel with `set <name> --channel …`.
+
+## Session folder
+
+- **"no session folder applies".** The working folder is not in a git repository, and there is no `.playwright-sessions/` in it or above it. Ask the person where to keep sessions, then run `init <folder>`. Setting `PLAYWRIGHT_SESSIONS_HOME` uses one folder everywhere.
+- **"was not created by playwright-sessions for this user on this machine, in this place".** The session folder came from somewhere else (a cloned repository, an archive, another computer), was copied or moved (a renamed project folder, too), or the per-user record was lost. Show the person the output of `trust`. Run `trust --yes` only if they made the folder and accept the browsers, switches and extensions it lists.
+- **"git tracks … file(s) inside".** Someone committed files into the session folder: the person, with `git add -f`, or a commit that came with `git pull`. The helper will not use the folder until the files are removed from the repository (`git rm -r --cached .playwright-sessions`). If the person committed their sessions and pushed them, those sign-ins are exposed: they should sign out of those accounts everywhere. If they did not commit them, treat the sessions as tampered with and remove them.
+- **"was not created in this session folder"**, or a session listed under `ignored`. A session folder was copied in from another session folder. Review it the same way with `trust`.
+- **Sessions are missing in a worktree or subfolder.** A linked worktree uses the main checkout's session folder, and a subfolder uses the nearest `.playwright-sessions/` above it, up to the repository's root. A submodule is a repository of its own, with its own sessions. `sessions.py list` shows which folder is used (`home`) and why (`source`).
+- **Sessions from version 0.1.** Version 0.1 kept every session in one per-user folder: `~/.local/share/playwright-sessions` on Linux, `~/Library/Application Support/playwright-sessions` on macOS and `%LOCALAPPDATA%\playwright-sessions` on Windows. `doctor` lists them. To keep them, review them with `sessions.py --home <that folder> trust` and confirm with `trust --yes`. Then use the folder from every project by setting `PLAYWRIGHT_SESSIONS_HOME` to it. Or move a stopped session's folder into a project's `.playwright-sessions/sessions/` and run `trust` there. On macOS and Windows the old folder's `state` subfolder holds the record of the session folders you made, so when cleaning up, delete only its `sessions` folder.
 
 ## Signed out unexpectedly
 
@@ -36,6 +45,6 @@ Start with `sessions.py doctor` and `sessions.py status <name>`. A failed start 
 
 ## Platform notes
 
-- **Windows.** Use `py -3` if `python3` is missing. The store is `%LOCALAPPDATA%\playwright-sessions`, private through the folder's default access control list. Stopping falls back to `taskkill` for the verified process.
+- **Windows.** Use `py -3` if `python3` is missing. A new session folder is limited to you, SYSTEM and Administrators with `icacls`, and so is one confirmed with `trust --yes`. Stopping falls back to `taskkill` for the verified process.
 - **macOS.** The system `python3` from the Command Line Tools (3.9) is enough. Chrome is looked up in `/Applications` and `~/Applications`.
 - **Linux.** Chrome, Edge, Chromium and Brave are looked up on `PATH`.

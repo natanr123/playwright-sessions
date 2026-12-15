@@ -2,7 +2,7 @@
 # skills/playwright-sessions/scripts/sessions.py and needs no installation.
 [project]
 name = "playwright-sessions"
-version = "0.1.0"
+version = "0.2.0"
 description = "Named, persistent and isolated browser sessions for Playwright and coding agents"
 readme = "README.md"
 license = "MIT"

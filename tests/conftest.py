@@ -33,6 +33,14 @@ def sessions() -> ModuleType:
     return load_sessions()
 
 
+@pytest.fixture(autouse=True)
+def private_state(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every test gets its own record of trusted session folders, and never
+    the developer's own store or settings."""
+    monkeypatch.setenv("PLAYWRIGHT_SESSIONS_STATE", str(tmp_path_factory.mktemp("state")))
+    monkeypatch.delenv("PLAYWRIGHT_SESSIONS_HOME", raising=False)
+
+
 def browser_available() -> bool:
     if os.environ.get("PWS_SKIP_CHROME"):
         return False

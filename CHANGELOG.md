@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented here. The project follows [Semantic Versioning](https://semver.org/).
 
+## 0.2.0 - 2026-12-15
+
+Sessions are now kept with each project. Version 0.1 kept them in one per-user folder; `doctor` lists any left there and explains how to keep them.
+
+- Each project keeps its sessions in `.playwright-sessions/` at the root of its git repository, made on first use and ignored by git. A linked worktree uses the main checkout's folder. `--home` and `PLAYWRIGHT_SESSIONS_HOME` still choose one folder everywhere.
+- Outside a git repository the place is not clear, so the agent asks the person and offers options. The new `init [folder]` command makes the chosen folder, and `~/.playwright-sessions` serves work outside projects.
+- Only session folders the helper made for the user on this machine, in that place, are used. A folder that comes with a repository or an archive, or is copied or moved, is refused until the person reviews it with the new `trust` command, which lists its browser, switches and extensions.
+- A session folder in which git tracks any file is refused, because `git pull` can write tracked files into it.
+- Outside a repository, the search for a session folder never enters folders the user does not own, such as `/tmp`.
+- On Windows, a new session folder is limited to the user, SYSTEM and Administrators.
+- Warnings when a Docker build would copy the sessions, or when they are in a synced folder such as OneDrive or Dropbox.
+- More refused Chrome switches (`--renderer-cmd-prefix`, `--gpu-launcher` and others that run another program), and a warning for `--load-extension`.
+- playwright-cli is the default driver. When it is missing, the agent asks before installing it, and without permission for a global install it runs the CLI through `npx`.
+- When playwright-cli cannot be used, the agent offers the Playwright MCP through an entry for the project only, never by changing the global entry. There are steps for Claude Code, Codex CLI and Antigravity CLI, and an explanation of why an MCP entry without `--cdp-endpoint` cannot reach a session.
+
 ## 0.1.0 - 2026-12-15
 
 First release.

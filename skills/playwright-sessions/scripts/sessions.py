@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -39,7 +40,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 SCHEMA = 1
 LOOPBACK = "127.0.0.1"
 IS_WINDOWS = os.name == "nt"
@@ -64,6 +65,11 @@ FORBIDDEN_FLAGS = {
     "--use-mock-keychain": "it changes how cookies are encrypted and can sign the profile out",
     "--disable-web-security": "it turns off the same-origin policy in a signed-in profile",
     "--enable-automation": "sessions run as an ordinary browser",
+    "--renderer-cmd-prefix": "it makes Chrome run another program",
+    "--utility-cmd-prefix": "it makes Chrome run another program",
+    "--gpu-launcher": "it makes Chrome run another program",
+    "--browser-subprocess-path": "it makes Chrome run another program",
+    "--ppapi-plugin-launcher": "it makes Chrome run another program",
 }
 #: Accepted, with a warning in the command's output.
 RISKY_FLAGS = {
@@ -72,6 +78,7 @@ RISKY_FLAGS = {
     "--allow-running-insecure-content": "HTTPS pages may load HTTP scripts",
     "--unsafely-treat-insecure-origin-as-secure": "an HTTP origin is treated as secure",
     "--disable-site-isolation-trials": "site isolation is off",
+    "--load-extension": "an unpacked extension can read every page and cookie of this profile",
 }
 
 #: Executables per channel. Linux names are looked up on PATH; macOS paths are
@@ -250,7 +257,7 @@ def harden_dir(path: Path, fix: bool = True) -> str | None:
     """Make a directory private to the current user (or, without `fix`, report
     that it is not). Refuse one owned by someone else."""
     if IS_WINDOWS:
-        return None  # %LOCALAPPDATA% is private to the user by its default ACL.
+        return None  # Windows uses access lists: see restrict_windows_folder.
     info = path.stat()
     if not stat.S_ISDIR(info.st_mode):
         raise UserError(f"{path} is not a directory")
@@ -262,6 +269,47 @@ def harden_dir(path: Path, fix: bool = True) -> str | None:
             return f"{path} is readable by other users (mode {mode:o}); the next open restricts it"
         os.chmod(path, 0o700)
         return f"restricted {path} to its owner (was {mode:o})"
+    return None
+
+
+def restrict_windows_folder(path: Path, existing: bool = False) -> str | None:
+    """Windows: limit a folder, and everything made in it, to the current user,
+    SYSTEM and Administrators, like the user's own folders. A project outside
+    the user's folder (C:\\dev) otherwise lets every user of the computer read
+    it. With `existing`, files already inside are reset to inherit that.
+    Returns a warning if it could not."""
+    system32 = Path(os.environ.get("SYSTEMROOT") or r"C:\Windows") / "System32"
+    try:
+        who = subprocess.run(
+            [str(system32 / "whoami.exe"), "/user", "/fo", "csv", "/nh"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        found = re.search(r'"(S-1-[0-9-]+)"\s*$', who.stdout.strip())
+        if not found:
+            raise ValueError("whoami did not report the user's SID")
+        icacls = str(system32 / "icacls.exe")
+        grants = [f"*{sid}:(OI)(CI)F" for sid in (found[1], "S-1-5-18", "S-1-5-32-544")]
+        for arguments in (["/reset"], ["/inheritance:r", "/grant:r", *grants]):  # drop every other entry
+            subprocess.run(
+                [icacls, str(path), *arguments, "/q"],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=60,
+            )
+        if existing and any(path.iterdir()):
+            subprocess.run(
+                [icacls, str(path / "*"), "/reset", "/t", "/c", "/q"],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=600,
+            )
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        return f"could not limit {path} to the current user ({error}); other users of this computer may read it"
     return None
 
 
@@ -298,6 +346,31 @@ def git_root(start: Path) -> Path | None:
     return None
 
 
+def main_checkout(root: Path) -> Path:
+    """The main working tree for a repository root. A linked worktree (git
+    worktree add) has a .git file that points into the main checkout's .git
+    folder; its sessions are kept with the main checkout's."""
+    marker = root / ".git"
+    try:
+        if not marker.is_file():
+            return root
+        text = marker.read_text(encoding="utf-8", errors="replace").strip()
+        if not text.startswith("gitdir:"):
+            return root
+        gitdir = Path(text[len("gitdir:") :].strip())
+        gitdir = gitdir if gitdir.is_absolute() else root / gitdir
+        commondir = gitdir / "commondir"
+        if not commondir.is_file():
+            return root  # a submodule, which is a repository of its own
+        common = Path(commondir.read_text(encoding="utf-8", errors="replace").strip())
+        common = Path(os.path.normpath(common if common.is_absolute() else gitdir / common))
+    except OSError:
+        return root
+    if common.name == ".git" and common.is_dir():
+        return common.parent
+    return root
+
+
 def ensure_not_committable(path: Path) -> None:
     """Refuse to write credentials into a git work tree unless git ignores the path."""
     root = git_root(path.parent)
@@ -326,10 +399,18 @@ def ensure_not_committable(path: Path) -> None:
         )
 
 
+HELD_LOCKS: set[str] = set()
+
+
 @contextlib.contextmanager
 def file_lock(path: Path, timeout: float = 90.0) -> Iterator[None]:
-    """An exclusive advisory lock shared by every command on one store."""
-    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+    """An exclusive advisory lock shared by every command on one store.
+    Re-entrant within this process, so nested locks on one file cannot hang."""
+    key = os.path.normcase(os.path.abspath(path))
+    if key in HELD_LOCKS:
+        yield
+        return
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         deadline = time.monotonic() + timeout
         while True:
@@ -347,7 +428,11 @@ def file_lock(path: Path, timeout: float = 90.0) -> Iterator[None]:
                 if time.monotonic() > deadline:
                     raise UserError("another playwright-sessions command is still running; try again") from None
                 time.sleep(0.1)
-        yield
+        HELD_LOCKS.add(key)
+        try:
+            yield
+        finally:
+            HELD_LOCKS.discard(key)
     finally:
         os.close(fd)  # Closing the descriptor releases the lock on every platform.
 
@@ -739,49 +824,229 @@ def display_problem(headless: bool) -> str | None:
 # --------------------------------------------------------------------------- store and sessions
 
 
-def default_home() -> Path:
+STORE_DIR = ".playwright-sessions"
+STORE_ID = re.compile(r"[0-9a-f]{32}")
+GITIGNORE = b"# Browser profiles with live sign-ins. Never commit them.\n*\n"
+#: Extensions Chrome installs into every profile by itself.
+CHROME_EXTENSIONS = {
+    "ghbmnnjooekpmoecnnnilnnbdlolhkhi": "Google Docs Offline",
+    "nmmhkkegccagdldgiimedpiccmgmieda": "Chrome Web Store Payments",
+}
+
+
+def find_store(start: Path) -> tuple[Path | None, str]:
+    """Where sessions are kept for a command run in `start`, and why.
+
+    $PLAYWRIGHT_SESSIONS_HOME wins. Otherwise the nearest .playwright-sessions
+    folder in `start` or above it, up to the root of its git repository, and
+    else that root: each project keeps its own sessions. Outside a repository
+    the search goes on upward, so ~/.playwright-sessions serves the home folder.
+    When nothing applies the location is unclear and the person chooses (init).
+    """
     override = os.environ.get("PLAYWRIGHT_SESSIONS_HOME")
     if override:
-        return Path(override).expanduser()
+        return Path(override).expanduser(), "PLAYWRIGHT_SESSIONS_HOME"
+    start = start.absolute()
+    project = git_root(start)
+    home = Path.home().absolute()
+    for directory in (start, *start.parents):
+        if project is None and not searchable(directory):
+            break
+        candidate = directory / STORE_DIR
+        if candidate.is_dir() or candidate.is_symlink():
+            return candidate, "found"
+        if directory == project:
+            return main_checkout(project) / STORE_DIR, "project"
+        if project is None and directory == home:
+            break
+    return None, "unclear"
+
+
+def searchable(directory: Path) -> bool:
+    """Outside a repository, whether to look for a session folder in
+    `directory`: only in folders the user owns, never in shared places such as
+    /tmp or a drive root, where another user could plant one."""
+    if IS_WINDOWS:
+        return directory != Path(directory.anchor)
+    try:
+        return directory.stat().st_uid == os.geteuid()
+    except OSError:
+        return False
+
+
+def same_place(first: Path | str, second: Path | str) -> bool:
+    return os.path.normcase(os.path.realpath(first)) == os.path.normcase(os.path.realpath(second))
+
+
+def tracked_files(folder: Path) -> list[str]:
+    """Files git tracks inside `folder`. A session folder must have none: a
+    `git pull` writes tracked files into it, over the ignored ones."""
+    git = find_program("git") if git_root(folder) else None
+    if git is None:
+        return []
+    try:
+        listing = subprocess.run(
+            [git, "--no-pager", "-c", "core.fsmonitor=false", "-C", str(folder), "ls-files", "-z", "--", "."],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if listing.returncode != 0:
+        return []
+    return [name for name in listing.stdout.decode("utf-8", "replace").split("\0") if name]
+
+
+def tracked_message(folder: Path, tracked: list[str]) -> str:
+    return (
+        f"git tracks {len(tracked)} file(s) inside {folder}, such as {tracked[0]}, so someone committed "
+        "sessions. They are not used. Show the person `git log -- <that folder>`. If they committed them, "
+        f"remove them from the repository (`git rm -r --cached {STORE_DIR}`), and if that was pushed, sign "
+        "out of those accounts everywhere. If they did not, the sessions may have been tampered with: remove them"
+    )
+
+
+def user_folder(xdg_variable: str, xdg_default: str) -> Path:
+    """This tool's per-user folder: %LOCALAPPDATA% on Windows, Application
+    Support on macOS, else $<xdg_variable> or ~/<xdg_default>."""
     if IS_WINDOWS:
         base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
     elif sys.platform == "darwin":
         base = Path.home() / "Library" / "Application Support"
     else:
-        xdg = os.environ.get("XDG_DATA_HOME", "")
-        base = Path(xdg) if os.path.isabs(xdg) else Path.home() / ".local" / "share"
+        xdg = os.environ.get(xdg_variable, "")
+        base = Path(xdg) if os.path.isabs(xdg) else Path.home() / xdg_default
     return base / "playwright-sessions"
+
+
+def state_home() -> Path:
+    """The per-user folder, outside every project, that records which session
+    folders this user created on this machine. $PLAYWRIGHT_SESSIONS_STATE
+    overrides it."""
+    override = os.environ.get("PLAYWRIGHT_SESSIONS_STATE")
+    if override:
+        return Path(override).expanduser()
+    if IS_WINDOWS or sys.platform == "darwin":
+        return user_folder("XDG_STATE_HOME", ".local/state") / "state"  # apart from version 0.1's sessions
+    return user_folder("XDG_STATE_HOME", ".local/state")
+
+
+def legacy_home() -> Path:
+    """Where version 0.1 kept every session."""
+    return user_folder("XDG_DATA_HOME", ".local/share")
+
+
+def known_stores() -> dict[str, Any]:
+    """Session folders this user created on this machine, by their random id."""
+    data = read_json(state_home() / "stores.json")
+    stores = data.get("stores") if isinstance(data, dict) else None
+    return stores if isinstance(stores, dict) else {}
+
+
+def remember_store(store_id: str, root: Path) -> None:
+    home = state_home()
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    harden_dir(home)
+    with file_lock(home / ".lock"):
+        stores = known_stores()
+        stores[store_id] = {"path": os.path.realpath(root), "added": now_iso()}
+        write_json(home / "stores.json", {"schema": SCHEMA, "stores": stores})
+
+
+def unclear_message(here: Path) -> str:
+    this_folder = f"this folder ({here}), " if searchable(here) else ""
+    return (
+        f"no session folder applies to {here}: it is not inside a git repository, and there is no "
+        f"{STORE_DIR} folder here or above it. Ask the person where to keep sessions. Offer {this_folder}their "
+        f"home folder ({Path.home()}, used outside projects) or another folder they own, then run `init <folder>`"
+    )
 
 
 STORE_README = """This folder holds browser profiles managed by playwright-sessions.
 Each profile keeps live sign-ins: anyone who can read it can act as those accounts.
-Do not copy, share, sync, back up to shared places, or commit this folder.
-https://github.com/natanr123/playwright-sessions
+Do not copy, share, sync or commit this folder, and keep it out of Docker build
+contexts (.dockerignore). https://github.com/natanr123/playwright-sessions
 """
+
+UNTRUSTED = (
+    "{root} was not created by playwright-sessions for this user on this machine, in this place. It may "
+    "have come with the repository, an archive or another computer, or been copied or moved here, and a "
+    "prepared session folder can run programs or carry browser extensions, so it is not used. Show the "
+    "person the output of `trust`, and run `trust --yes` only if they made this folder and accept what it lists"
+)
 
 
 class Store:
-    def __init__(self, root: Path) -> None:
+    """A folder of sessions. Only folders this tool created for this user on
+    this machine, in their place, are used: each gets a random id when it is
+    made, recorded with its path in the per-user state folder, and each
+    session records its store's id. A session folder that arrives from
+    elsewhere (a repository, an archive, a copy) is refused until the person
+    reviews it (`trust`)."""
+
+    def __init__(self, root: Path, source: str = "--home") -> None:
         self.root = root.expanduser().absolute()
+        self.source = source
         self.sessions = self.root / "sessions"
+        self.id_path = self.root / "store.json"
         self.notes: list[str] = []
+        self.created = False
+        self._id: str | None = None
 
     def exists(self) -> bool:
-        return self.sessions.is_dir()
+        return self.root.exists() or self.root.is_symlink()
+
+    @property
+    def id(self) -> str | None:
+        if self._id is None and self.id_path.is_file() and not self.id_path.is_symlink():
+            data = read_json(self.id_path)
+            value = data.get("id") if isinstance(data, dict) else None
+            self._id = value if isinstance(value, str) and STORE_ID.fullmatch(value) else None
+        return self._id
+
+    def trusted(self) -> bool:
+        """Made by this tool, for this user, on this machine, in this place.
+        A copy or a move keeps the id but needs a review (`trust`)."""
+        entry = known_stores().get(self.id) if self.id else None
+        path = entry.get("path") if isinstance(entry, dict) else None
+        return isinstance(path, str) and same_place(path, self.root)
+
+    def check(self) -> None:
+        """Refuse a folder that this user did not create here as a session store."""
+        if self.root.is_symlink() or not self.root.is_dir():
+            raise UserError(f"{self.root} is a link or a file, not a session folder. Use the real folder")
+        if not self.trusted():
+            raise UserError(UNTRUSTED.format(root=self.root))
+        tracked = tracked_files(self.root)
+        if tracked:
+            raise UserError(tracked_message(self.root, tracked))
 
     def ensure(self) -> Store:
+        """Create the store, or check the one that is there, and keep it private."""
+        if self.root.is_symlink() or (self.root.exists() and not self.root.is_dir()):
+            self.check()
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.sessions.mkdir(mode=0o700, exist_ok=True)
-        for directory in (self.root, self.sessions):
-            note = harden_dir(directory)
-            if note:
-                self.notes.append(note)
-        guard = self.root / ".gitignore"
-        if not guard.exists():
-            write_private(guard, b"# Browser profiles with live sign-ins. Never commit them.\n*\n")
-        readme = self.root / "README.txt"
-        if not readme.exists():
-            write_private(readme, STORE_README.encode("utf-8"))
+        with file_lock(self.root / ".lock"):
+            fresh = {entry.name for entry in self.root.iterdir()} <= {".lock"}
+            if not fresh:
+                self.check()
+            notes = [harden_dir(self.root)]  # refuses a folder of another user before anything is written
+            if fresh:
+                if IS_WINDOWS:
+                    notes.append(restrict_windows_folder(self.root))
+                write_private(self.root / ".gitignore", GITIGNORE)  # first, so git never sees the rest
+                self._id = secrets.token_hex(16)
+                write_json(self.id_path, {"schema": SCHEMA, "id": self._id, "created": now_iso()})
+                remember_store(self._id, self.root)
+                self.created = True
+                notes.extend((docker_exposure(self.root), sync_exposure(self.root)))
+            self.sessions.mkdir(mode=0o700, exist_ok=True)
+            notes.append(harden_dir(self.sessions))
+            self.notes.extend(note for note in notes if note)
+            for name, content in ((".gitignore", GITIGNORE), ("README.txt", STORE_README.encode("utf-8"))):
+                if not (self.root / name).exists():
+                    write_private(self.root / name, content)
         return self
 
     @contextlib.contextmanager
@@ -790,27 +1055,109 @@ class Store:
         with file_lock(self.root / ".lock"):
             yield
 
-    def names(self) -> list[str]:
-        if not self.exists():
+    def scan(self) -> list[tuple[str, bool]]:
+        """(name, made in this store) for every session folder."""
+        if self.sessions.is_symlink() or not self.sessions.is_dir():
             return []
-        return sorted(
-            entry.name
-            for entry in self.sessions.iterdir()
-            if NAME_PATTERN.fullmatch(entry.name) and (entry / "session.json").is_file()
-        )
+        found = []
+        for entry in self.sessions.iterdir():
+            meta_path = entry / "session.json"
+            if NAME_PATTERN.fullmatch(entry.name) and not entry.is_symlink() and meta_path.is_file():
+                try:
+                    meta = read_json(meta_path)
+                except UserError:
+                    meta = None
+                own = isinstance(meta, dict) and self.id is not None and meta.get("store") == self.id
+                found.append((entry.name, own))
+        return sorted(found)
+
+    def names(self) -> list[str]:
+        return [name for name, own in self.scan() if own]
+
+    def foreign(self) -> list[str]:
+        return [name for name, own in self.scan() if not own]
 
     def get(self, name: str) -> Session:
         session = Session(self, name)
-        if not session.meta_path.is_file():
+        if session.dir.is_symlink() or not session.meta_path.is_file():
             known = self.names()
             close = difflib.get_close_matches(name, known, n=3)
             hint = f" Did you mean: {', '.join(close)}?" if close else ""
             listing = f" Existing sessions: {', '.join(known)}." if known else " There are no sessions yet."
             raise UserError(f"no session named {name!r}.{hint}{listing} Create it with `create {name}`")
+        _ = session.meta  # refuses a session folder that this store did not create
         return session
 
     def all(self) -> list[Session]:
         return [Session(self, name) for name in self.names()]
+
+
+def extensions_in(profile: Path) -> dict[str, str]:
+    """Extensions installed in a profile folder, by id, with Chrome's own marked."""
+    found: dict[str, str] = {}
+    if profile.is_dir() and not profile.is_symlink():
+        for folder in sorted(profile.glob("*/Extensions")):
+            for entry in sorted(folder.iterdir()) if folder.is_dir() else []:
+                if entry.is_dir() and not entry.name.startswith("Temp"):
+                    known = CHROME_EXTENSIONS.get(entry.name)
+                    found[entry.name] = f"{known} (Chrome adds it)" if known else "not a Chrome default"
+    return found
+
+
+def docker_exposure(store_root: Path) -> str | None:
+    """A warning when a Docker build of the folder holding the store would copy it."""
+    context = store_root.parent
+    if not any((context / name).is_file() for name in ("Dockerfile", "Containerfile")):
+        return None
+    ignore = context / ".dockerignore"
+    lines: list[str] = []
+    if ignore.is_file():
+        lines = [line.strip().lstrip("/").rstrip("/") for line in ignore.read_text(errors="replace").splitlines()]
+    if any(line in (STORE_DIR, f"**/{STORE_DIR}", "*", "**", ".*") for line in lines):
+        return None
+    return f"{context} has a Dockerfile: add `{STORE_DIR}/` to {ignore}, or a build copies every session into the image"
+
+
+SYNCED_FOLDER = re.compile(
+    r"dropbox( \(.*\))?|onedrive( - .*)?|google ?drive(-.*)?|icloud ?drive|mobile documents|cloudstorage"
+    r"|nextcloud|owncloud|pcloud drive|box sync",
+    re.IGNORECASE,
+)
+
+
+def sync_exposure(store_root: Path) -> str | None:
+    """A warning when the store seems to be inside a cloud-synced folder."""
+    synced = [os.environ.get(name, "") for name in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial")]
+    for value in synced if IS_WINDOWS else []:
+        if value and store_root.is_relative_to(Path(value)):
+            return sync_warning(store_root, Path(value).name)
+    for part in store_root.parts:
+        if SYNCED_FOLDER.fullmatch(part):
+            return sync_warning(store_root, part)
+    return None
+
+
+def sync_warning(store_root: Path, service: str) -> str:
+    return (
+        f"{store_root} seems to be inside a synced folder ({service}), which uploads its sign-ins. "
+        "Keep sessions in a folder that is not synced: `init <folder>`, or set PLAYWRIGHT_SESSIONS_HOME"
+    )
+
+
+def legacy_note(store: Store | None) -> str | None:
+    """Sessions left in version 0.1's per-user folder, if any."""
+    old = legacy_home()
+    folder = old / "sessions"
+    if (store is not None and store.root == old.absolute()) or not folder.is_dir():
+        return None
+    names = sorted(entry.name for entry in folder.iterdir() if (entry / "session.json").is_file())
+    if not names:
+        return None
+    return (
+        f"{len(names)} session(s) from version 0.1 are in {old}: {', '.join(names)}. To keep them, review "
+        f"them with `--home {old} trust`, then use that folder with --home or PLAYWRIGHT_SESSIONS_HOME, or "
+        "move a session folder into a project's .playwright-sessions/sessions and run `trust` there"
+    )
 
 
 class Endpoint:
@@ -842,6 +1189,11 @@ class Session:
             value = read_json(self.meta_path)
             if not isinstance(value, dict) or value.get("schema") != SCHEMA:
                 raise UserError(f"{self.meta_path} is not a playwright-sessions {SCHEMA} file")
+            if self.store.id is None or value.get("store") != self.store.id:
+                raise UserError(
+                    f"session {self.name!r} was not created in this session folder: it may have come with "
+                    "the repository, so it is not used. Show the person the output of `trust`"
+                )
             self._meta = value
         return self._meta
 
@@ -1181,19 +1533,53 @@ def emit(value: Any) -> None:
     print(json.dumps(value, indent=2, ensure_ascii=False))
 
 
+def resolve(args: argparse.Namespace) -> tuple[Path | None, str]:
+    if args.home:
+        return args.home, "--home"
+    return find_store(Path.cwd())
+
+
+def current_store(args: argparse.Namespace) -> Store | None:
+    """The session store for this command, or None when none applies. Refuses
+    a folder there that this user did not create on this machine."""
+    root, source = resolve(args)
+    if root is None:
+        return None
+    store = Store(root, source)
+    if store.exists():
+        store.check()
+    return store
+
+
 def store_of(args: argparse.Namespace) -> Store:
-    return Store(args.home or default_home())
+    store = current_store(args)
+    if store is None:
+        raise UserError(unclear_message(Path.cwd()))
+    return store
 
 
 def cmd_list(args: argparse.Namespace) -> None:
-    store = store_of(args)
+    store = current_store(args)
+    if store is None:
+        here = Path.cwd()
+        folders = [folder for folder in (here, Path.home()) if searchable(folder)]
+        options = [str(folder / STORE_DIR) for folder in dict.fromkeys(folders)]
+        emit({"home": None, "sessions": [], "note": unclear_message(here), "options": options})
+        return
     sessions = []
     for session in store.all():
         try:
             sessions.append(session.summary(session.endpoint()))
         except UserError as error:
             sessions.append({"session": session.name, "status": "unreadable", "note": str(error)})
-    emit({"home": str(store.root), "sessions": sessions})
+    out: dict[str, Any] = {"home": str(store.root), "source": store.source, "sessions": sessions}
+    if not store.exists():
+        out["note"] = f"no sessions yet. The first `create` makes {store.root}, which git ignores"
+    ignored = store.foreign()
+    if ignored:
+        out["ignored"] = ignored
+        out["note"] = "these session folders were not created in this store and are not used. See `trust`"
+    emit(out)
 
 
 def cmd_create(args: argparse.Namespace) -> None:
@@ -1210,6 +1596,7 @@ def cmd_create(args: argparse.Namespace) -> None:
         root = git_root(Path.cwd())
         session._meta = {
             "schema": SCHEMA,
+            "store": store.id,
             "name": args.name,
             "purpose": args.purpose or "",
             "account": args.account or "",
@@ -1223,7 +1610,15 @@ def cmd_create(args: argparse.Namespace) -> None:
             "project": str(root or Path.cwd()),
         }
         session.save()
-    out = {"created": args.name, "directory": str(session.dir), "browser": str(executable), "channel": channel}
+    out = {
+        "created": args.name,
+        "home": str(store.root),
+        "directory": str(session.dir),
+        "browser": str(executable),
+        "channel": channel,
+    }
+    if store.created:
+        out["note"] = f"made {store.root} to keep sessions; git ignores it. Tell the person where sessions are kept"
     if warnings or store.notes:
         out["warnings"] = warnings + store.notes
     out["next"] = f"open {args.name} <sign-in URL>, then let the person sign in in that window"
@@ -1291,14 +1686,17 @@ def cmd_open(args: argparse.Namespace) -> None:
 
 
 def cmd_status(args: argparse.Namespace) -> None:
-    store = store_of(args)
     if args.name:
-        session = store.get(args.name)
+        session = store_of(args).get(args.name)
         out = session.summary(session.endpoint(), with_tabs=True)
         runtime = read_json(session.runtime_path) or {}
         if out["status"] == "running" and runtime.get("pid"):
             out["pid"] = runtime["pid"]
         emit(out)
+        return
+    store = current_store(args)
+    if store is None:
+        emit({"home": None, "running": [], "note": unclear_message(Path.cwd())})
         return
     running = []
     for session in store.all():
@@ -1567,9 +1965,110 @@ def cookie_encryption(profile: Path) -> str | None:
     return None
 
 
+def cmd_init(args: argparse.Namespace) -> None:
+    here = Path.cwd()
+    if args.folder:
+        folder = Path(args.folder).expanduser().absolute()
+        if not folder.is_dir():
+            raise UserError(f"{folder} is not an existing folder")
+        root, source = folder / STORE_DIR, "init"
+    else:
+        found, source = resolve(args)
+        if found is None:
+            raise UserError(unclear_message(here))
+        root = found
+    store = Store(root, source).ensure()
+    out: dict[str, Any] = {"home": str(store.root), "created": store.created, "sessions": store.names()}
+    used, used_source = resolve(args)
+    if used is not None and Store(used).root == store.root:
+        if store.created:
+            out["note"] = f"sessions are kept in {store.root}; git ignores it"
+    elif used_source == "PLAYWRIGHT_SESSIONS_HOME":
+        out["note"] = f"PLAYWRIGHT_SESSIONS_HOME is set to {used}, so commands use that folder, not this one"
+    else:
+        reach = "" if git_root(store.root.parent) else ", outside git repositories"
+        out["note"] = (
+            f"commands run in {here} use {used or 'no session folder'}, not this one. This one is used in "
+            f"{store.root.parent} and the folders below it{reach}. Elsewhere, pass --home {store.root}"
+        )
+    if store.notes:
+        out["warnings"] = store.notes
+    emit(out)
+
+
+def cmd_trust(args: argparse.Namespace) -> None:
+    root, source = resolve(args)
+    if root is None:
+        raise UserError(unclear_message(Path.cwd()))
+    store = Store(root, source)
+    if store.root.is_symlink() or not store.root.is_dir():
+        raise UserError(f"{store.root} is not a session folder")
+    harden_dir(store.root, fix=False)  # refuses a folder that belongs to another user
+    tracked = tracked_files(store.root)
+    if tracked:
+        raise UserError(tracked_message(store.root, tracked))
+    trusted = store.trusted()
+    review = []
+    for name, own in store.scan():
+        if trusted and own:
+            continue
+        entry: dict[str, Any] = {"session": name}
+        try:
+            meta = read_json(store.sessions / name / "session.json")
+        except UserError:
+            meta = None
+        if not isinstance(meta, dict) or meta.get("schema") != SCHEMA:
+            entry["problem"] = "not a playwright-sessions session file; it stays unused"
+        else:
+            for key in ("channel", "browser_path", "chrome_args", "port", "headless"):
+                entry[key] = meta.get(key)
+            entry["extensions"] = extensions_in(store.sessions / name / "profile")
+        review.append(entry)
+    if trusted and not review:
+        emit({"home": str(store.root), "trusted": True, "note": "nothing to review"})
+        return
+    if not args.yes:
+        emit(
+            {
+                "home": str(store.root),
+                "trusted": trusted,
+                "review": review,
+                "next": "show this to the person. Only if they made this folder and accept these browsers, "
+                "switches and extensions, run `trust --yes`",
+            }
+        )
+        return
+    # Never adopt an id that came with the folder: its author could have planted the same id elsewhere.
+    store_id = store.id if trusted and store.id else secrets.token_hex(16)
+    with file_lock(store.root / ".lock"):
+        if not trusted:
+            write_json(store.id_path, {"schema": SCHEMA, "id": store_id, "created": now_iso()})
+        stamped = []
+        for name, own in store.scan():
+            path = store.sessions / name / "session.json"
+            try:
+                meta = read_json(path)
+            except UserError:
+                continue
+            if isinstance(meta, dict) and meta.get("schema") == SCHEMA:
+                if not (trusted and own):
+                    meta["store"] = store_id
+                    write_json(path, meta)
+                stamped.append(name)
+        remember_store(store_id, store.root)
+    notes = []
+    if IS_WINDOWS:
+        notes.append(restrict_windows_folder(store.root, existing=True))
+    trusted_store = Store(store.root, source).ensure()
+    notes.extend(trusted_store.notes)
+    out: dict[str, Any] = {"home": str(trusted_store.root), "trusted": True, "sessions": stamped}
+    if any(notes):
+        out["warnings"] = [note for note in notes if note]
+    emit(out)
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     """Report problems; exit status 1 when a check fails."""
-    store = store_of(args)
     checks: list[dict[str, Any]] = []
 
     def check(name: str, status: str, detail: str) -> None:
@@ -1587,25 +2086,52 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     check("display", "warn" if problem else "ok", problem or "headed windows can open")
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         check("user", "warn", "running as root: Chrome needs --no-sandbox, which weakens isolation")
-    root = git_root(store.root)
-    if root:
-        check(
-            "store location",
-            "warn",
-            f"{store.root} is inside the git repository {root}. It is ignored by a "
-            "nested .gitignore, but search tools, IDEs, backups and Docker build "
-            "contexts can still read it. Prefer the default location",
-        )
+    root, source = resolve(args)
+    store = Store(root, source) if root is not None else None
+    usable = False
+    if store is None:
+        check("session folder", "info", unclear_message(Path.cwd()))
     else:
-        check("store location", "ok", str(store.root))
-    if store.exists():
-        try:
-            notes = [
-                note for note in (harden_dir(store.root, fix=False), harden_dir(store.sessions, fix=False)) if note
-            ]
-            check("store permissions", "warn" if notes else "ok", "; ".join(notes) or "private to the current user")
-        except UserError as error:
-            check("store permissions", "fail", str(error))
+        why = {
+            "--home": "set by --home",
+            "PLAYWRIGHT_SESSIONS_HOME": "set by PLAYWRIGHT_SESSIONS_HOME",
+            "found": "found in this folder or above",
+            "project": "this project's folder",
+        }.get(source, source)
+        check("session folder", "ok", f"{store.root} ({why}{'' if store.exists() else ', made on first use'})")
+        if store.exists():
+            try:
+                store.check()
+                usable = True
+                notes = [
+                    note
+                    for note in (
+                        harden_dir(store.root, fix=False),
+                        harden_dir(store.sessions, fix=False) if store.sessions.is_dir() else None,
+                    )
+                    if note
+                ]
+                check(
+                    "folder permissions", "warn" if notes else "ok", "; ".join(notes) or "private to the current user"
+                )
+                ignored = store.foreign()
+                if ignored:
+                    check(
+                        "unknown sessions",
+                        "warn",
+                        f"not created in this session folder, so not used (see `trust`): {', '.join(ignored)}",
+                    )
+            except UserError as error:
+                check("folder check", "fail", str(error))
+        exposure = docker_exposure(store.root)
+        if exposure:
+            check("docker", "warn", exposure)
+        synced = sync_exposure(store.root)
+        if synced:
+            check("sync", "warn", synced)
+    old = legacy_note(store)
+    if old:
+        check("old sessions", "info", old)
     others = other_users()
     if others:
         check(
@@ -1627,7 +2153,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "your Playwright client does too (NO_PROXY=127.0.0.1)",
         )
     sessions = []
-    for session in store.all():
+    for session in store.all() if store is not None and usable else []:
         try:
             entry = {"session": session.name, "status": session.state()}
             warnings = session.harden(fix=False)
@@ -1666,7 +2192,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"playwright-sessions {VERSION}")
     parser.add_argument(
-        "--home", type=Path, help="session store (default: $PLAYWRIGHT_SESSIONS_HOME, else the per-user data folder)"
+        "--home",
+        type=Path,
+        help="session folder to use (default: $PLAYWRIGHT_SESSIONS_HOME, else this project's .playwright-sessions)",
     )
     commands = parser.add_subparsers(dest="command", metavar="<command>", required=True)
 
@@ -1716,9 +2244,9 @@ def build_parser() -> argparse.ArgumentParser:
     command = add("status", cmd_status, "show one session in detail, or every running session")
     command.add_argument("name", nargs="?", type=session_name)
 
-    command = add("stop", cmd_stop, "close a session's browser gracefully (only browsers of this store)")
+    command = add("stop", cmd_stop, "close a session's browser gracefully (only browsers of this session folder)")
     command.add_argument("name", nargs="?", type=session_name)
-    command.add_argument("--all", action="store_true", help="stop every running session of this store")
+    command.add_argument("--all", action="store_true", help="stop every running session of this session folder")
     command.add_argument("--force", action="store_true", help="kill the browser if it ignores the close request")
     command.add_argument("--timeout", type=float, default=20.0, help="seconds to wait for a clean exit")
 
@@ -1764,7 +2292,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--origin", action="append", default=[], type=web_origin, help="only import this site, repeatable"
     )
 
-    add("doctor", cmd_doctor, "check the browser, store permissions and security warnings")
+    command = add("init", cmd_init, "make the folder that keeps sessions (default: at the git repository's root)")
+    command.add_argument("folder", nargs="?", help="keep sessions in <folder>/.playwright-sessions")
+
+    command = add("trust", cmd_trust, "review a session folder this tool did not make here; --yes to use it")
+    command.add_argument("--yes", action="store_true", help="confirm, after the person has reviewed it")
+
+    add("doctor", cmd_doctor, "check the browser, session folder, permissions and security warnings")
     return parser
 
 

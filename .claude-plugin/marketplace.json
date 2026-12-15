@@ -10,7 +10,7 @@
       "name": "playwright-sessions",
       "source": "./",
       "description": "Named, persistent and isolated browser sessions for Playwright and coding agents.",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "category": "development",
       "tags": [
         "playwright",

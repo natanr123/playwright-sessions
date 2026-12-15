@@ -49,7 +49,8 @@ def visit(cli: CLI, name: str, url: str) -> None:
 
 
 def test_lifecycle_and_storage_state(cli: CLI, home: Path, site: str, tmp_path: Path) -> None:
-    assert cli("list") == {"home": str(home), "sessions": []}
+    listing = cli("list")
+    assert listing["home"] == str(home) and listing["sessions"] == []
     assert not home.exists(), "listing must not create the store"
 
     created = cli("create", "app-admin", "--purpose", "local app, admin", "--headless")
@@ -197,7 +198,7 @@ def test_doctor(cli: CLI) -> None:
     cli("create", "checked", "--headless")
     report = cli("doctor")
     assert report["result"] in ("ok", "warn")
-    assert {c["check"] for c in report["checks"]} >= {"python", "browser", "store location"}
+    assert {c["check"] for c in report["checks"]} >= {"python", "browser", "session folder"}
     assert report["sessions"][0]["session"] == "checked"
 
 

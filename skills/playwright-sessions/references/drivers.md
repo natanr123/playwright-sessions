@@ -4,6 +4,12 @@
 
 Always write the endpoint with `127.0.0.1`, never `localhost`. Chrome listens on IPv4 only, and `localhost` can resolve to `::1` first.
 
+Use the first driver that works:
+
+1. **playwright-cli**, the default. It needs no configuration and drives several sessions at once.
+2. **The Playwright MCP server**, when playwright-cli cannot be installed or the person prefers the MCP. It needs an MCP entry for the project and a restart of the agent, and drives one session at a time.
+3. **A Playwright script**, for repeatable jobs, or when neither is available. Python's `playwright` package does not need Node.js.
+
 ## playwright-cli
 
 [playwright-cli](https://github.com/microsoft/playwright-cli) is Microsoft's command-line driver for coding agents. Each attached browser is a named session, which suits several accounts at once.
@@ -22,32 +28,34 @@ playwright-cli -s=shop-admin detach        # the browser keeps running
 - Do not run `playwright-cli list --all`. It prints the names and email addresses of every profile in the person's everyday browsers.
 - playwright-cli writes snapshots and logs to `.playwright-cli/` in the working directory. Make sure the project ignores it in git; snapshots contain page text.
 - In a signed-in session, avoid `cookie-*`, `localstorage-*` and `sessionstorage-*` commands, which print values. Use `sessions.py inspect <name>` instead.
-- If `playwright-cli` is missing, recent Playwright versions include it: try `npx --no-install playwright cli --help` in the project. Otherwise ask the person before installing it globally (`npm install -g @playwright/cli@latest`).
+
+**When it is missing.** Ask the person to install it: `npm install -g @playwright/cli@latest`. Without permission for a global install, `npx @playwright/cli@latest <command>` runs the same CLI from npm's cache. Attached sessions carry over between calls, verified with 0.1.26. Projects with a recent Playwright also include it as `npx --no-install playwright cli`. If the person declines, use the MCP; without Node.js, use a Python script.
 
 ## The Playwright MCP server
 
-The MCP server binds to one CDP endpoint when the agent starts it. Give it a fixed port, open sessions on that port, and switch sessions behind it.
+Use the MCP when playwright-cli cannot be installed or the person prefers the MCP. When the agent starts the MCP, its entry decides whether it attaches to a running browser or launches its own. It attaches only with `--cdp-endpoint`, and none of its tools can attach later. The usual global entry, `npx @playwright/mcp@latest` without `--cdp-endpoint`, drives a separate, signed-out browser. Never use such an entry for a session, and never copy a session's login into its browser (`browser_set_storage_state`). That would put a live login in a profile not tied to one account.
 
-1. Pick a free port for this setup, for example 9333, and keep it. Different projects that run at the same time need different ports.
-2. Register the MCP with that endpoint. The `--` keeps the agent's CLI from reading the MCP's flags.
+1. **Check the entry that applies in this project.** Claude Code: `claude mcp get playwright`, which also shows its scope. Codex CLI: `codex mcp get playwright`. Antigravity CLI: `agy mcp list`. If its arguments include `--cdp-endpoint` with a port, use that port and go to step 4.
+2. **Choose a port** that is free and that no other project's entry uses, for example one between 9300 and 9499. Projects that run at the same time need different ports. Ask the person if unsure.
+3. **Add an entry for this project only, with the person's consent.** Never change the global entry. Every other project would then lose its browser whenever no session is open on that port.
 
-   | Agent | Command |
+   | Agent | Entry for this project only |
    | --- | --- |
-   | Claude Code | `claude mcp add playwright -- npx @playwright/mcp@latest --cdp-endpoint http://127.0.0.1:9333` (default scope: this project) |
-   | Codex CLI | `codex mcp add playwright -- npx @playwright/mcp@latest --cdp-endpoint http://127.0.0.1:9333` (shared by all projects) |
-   | Antigravity CLI | `agy mcp add playwright -- npx @playwright/mcp@latest --cdp-endpoint http://127.0.0.1:9333` |
+   | Claude Code | In the project, run `claude mcp add playwright -- npx @playwright/mcp@latest --cdp-endpoint http://127.0.0.1:<port>`. The default scope, `local`, applies to this project only and takes precedence over a global `playwright` entry. Do not use `--scope project`, which writes the `.mcp.json` that everyone who clones the repository gets. |
+   | Codex CLI | `codex mcp add` changes the global configuration. Add the entry to `.codex/config.toml` in the project instead: `[mcp_servers.playwright]` with `command = "npx"` and `args = ["-y", "@playwright/mcp@latest", "--cdp-endpoint", "http://127.0.0.1:<port>"]`. Codex reads that file only in trusted projects, and there it overrides the global entry. If git tracks the file, ask the person first, because the port is specific to this machine. |
+   | Antigravity CLI | `agy mcp add` has no per-project option. Add a separate entry instead of changing `playwright`, such as `agy mcp add playwright-session -- npx @playwright/mcp@latest --cdp-endpoint http://127.0.0.1:<port>`, and use that entry's tools for sessions. |
 
-   Other clients take the same `command` and `args` in their MCP JSON. An existing `playwright` entry without `--cdp-endpoint` launches a separate, signed-out browser. Ask the person before replacing it. Restart or reconnect the MCP after the change.
-3. Pin each session to the port, or pass it when opening.
+   Other clients take the same `command` and `args` in their MCP settings. The `--` keeps the agent's CLI from reading the MCP's flags. Then ask the person to restart the agent, or to reconnect the server (`/mcp` in Claude Code).
+4. **Open sessions on that port.** Pin a session to it, or pass the port when opening.
 
    ```bash
-   sessions.py set shop-admin --port 9333
-   sessions.py open shop-admin                       # on 9333
-   sessions.py open shop-buyer --port 9333 --replace # switch: stops shop-admin, opens shop-buyer there
+   sessions.py set shop-admin --port 9333              # this project's MCP port
+   sessions.py open shop-admin                         # on 9333
+   sessions.py open shop-buyer --port 9333 --replace   # switch: stops shop-admin, opens shop-buyer there
    ```
 
    The MCP reconnects on its next tool call, verified with `@playwright/mcp` 0.0.87. Read the signed-in identity again after every switch.
-4. **Check the binding before trusting the tools.** The tab list from the MCP's `browser_tabs` must match `sessions.py status <name>`. If it does not, the MCP is driving another browser: check its `--cdp-endpoint` and restart it.
+5. **Check the binding before trusting the tools.** The tab list from the MCP's `browser_tabs` must match `sessions.py status <name>`. If it does not, the MCP is driving another browser: check its `--cdp-endpoint` and restart it.
 
 Notes:
 

@@ -3,6 +3,7 @@
 Playwright Sessions is an [Agent Skill](https://agentskills.io/specification) that gives coding agents named browser sessions that stay signed in between runs. Each session is its own Chrome profile for one account or role. The person signs in once, and every later agent session, script or test attaches to that browser over CDP.
 
 - **Signed in once, reused for weeks.** Sign-ins survive restarts, new agent sessions and reboots.
+- **Kept with the project.** Each project keeps its sessions in its own `.playwright-sessions/` folder, private to you and ignored by git. A repository cannot ship sessions of its own: the helper uses only folders it made for you on this machine.
 - **One account per profile.** A session for `github-work` cannot silently turn into `github-personal`. Agents check the signed-in identity before they act.
 - **Real Chrome, attached.** Chrome starts as an ordinary browser, so sign-in pages that reject automation-launched browsers keep working, and cookies stay encrypted by the OS keyring. Playwright attaches through [playwright-cli](https://github.com/microsoft/playwright-cli), the [Playwright MCP server](https://github.com/microsoft/playwright-mcp), or a script in any language.
 - **Many at once.** Two users in one flow, several roles in a test, or several agents in parallel. Each session gets its own endpoint.
@@ -30,17 +31,28 @@ Playwright Sessions is an [Agent Skill](https://agentskills.io/specification) th
 | Codex CLI | `~/.agents/skills/` |
 | Antigravity CLI | `~/.gemini/config/skills/` |
 
-**Requirements.** Python 3.9 or newer, and Google Chrome, Microsoft Edge, Chromium or Brave. The agent drives the browser with playwright-cli (recommended), the Playwright MCP server, or the Playwright library.
+**Where sessions are kept.** Each git repository keeps its sessions in its own `.playwright-sessions/` folder, made on first use and ignored by git. Outside a repository, the agent asks you where to keep them. Set `PLAYWRIGHT_SESSIONS_HOME` to use one folder for every project.
+
+**Requirements.** Python 3.9 or newer, and Google Chrome, Microsoft Edge, Chromium or Brave. The agent drives the browser with playwright-cli by default. The Playwright MCP server, set up for the project, and the Playwright library also work.
 
 ### Install steps for agents
 
 Follow these steps when a person gives you this repository's link and asks you to install it. If they only shared the link, describe the skill in two sentences and ask whether to install it.
 
 1. Fetch the repository at a release tag or a specific commit, for example `git clone --depth 1 https://github.com/natanr123/playwright-sessions`. Read `skills/playwright-sessions/SKILL.md` before installing.
-2. Copy the whole `skills/playwright-sessions/` folder, with `scripts/`, `references/` and `agents/`, to `playwright-sessions/` under your client's personal skills folder (table above; honor a configured profile path). When updating, replace the old folder. Sessions live in a separate store and are kept.
-3. Check it: `python3 <skills folder>/playwright-sessions/scripts/sessions.py doctor` (`py -3` on Windows). Report any `fail` or `warn`.
-4. Find a driver: `playwright-cli --version`, `npx --no-install playwright cli --help` in a project with a recent Playwright, or a Playwright MCP entry started with `--cdp-endpoint`. If none is available, ask the person before running `npm install -g @playwright/cli@latest`. Change an existing MCP configuration only with their consent, as shown in [Driving a session](skills/playwright-sessions/references/drivers.md#the-playwright-mcp-server).
-5. Tell the person how to use it. They can ask in plain words ("open my GitHub work session"), or run `/playwright-sessions` in Claude Code or Antigravity, or `$playwright-sessions` in Codex. Mention reloading skills or starting a new session if the client needs it.
+2. Copy the whole `skills/playwright-sessions/` folder, with `scripts/`, `references/` and `agents/`, to `playwright-sessions/` under your client's personal skills folder (table above; honor a configured profile path). When updating, replace the old folder. Sessions live in the projects' session folders and are kept.
+3. Check it: `python3 <skills folder>/playwright-sessions/scripts/sessions.py doctor` (`py -3` on Windows), run from the person's working folder. Report any `fail` or `warn`.
+4. Choose where sessions are kept. The `session folder` check of `doctor` shows it.
+   - **It names a folder.** The place is clear. Usually that is the git repository's `.playwright-sessions/`, made the first time a session is created there and ignored by git. Tell the person. Nothing needs to be made now.
+   - **"no session folder applies".** The working folder is outside any git repository, so ask the person where to keep sessions. Offer these options:
+     - **Each project, when first used** (recommended). Nothing is made now. Each git repository gets its own folder the first time a session is created there, and the agent asks again when it works outside a repository.
+     - **This folder**, and the folders below it: `sessions.py init .`
+     - **Their home folder**, for work outside projects: `sessions.py init ~`
+     - **Another folder** they name: `sessions.py init <folder>`
+
+   To use one set of sessions in every project instead, the person sets `PLAYWRIGHT_SESSIONS_HOME` to a folder they own.
+5. Set up a driver. The default is playwright-cli. If `playwright-cli --version` fails, ask the person before running `npm install -g @playwright/cli@latest`. If they decline or it cannot be installed, offer the Playwright MCP instead, through an entry for this project only, as shown in [Driving a session](skills/playwright-sessions/references/drivers.md#the-playwright-mcp-server). Never change the global MCP entry. An MCP entry without `--cdp-endpoint` launches its own browser and cannot reach a session.
+6. Tell the person how to use it. Say where their sessions are kept. They can ask in plain words ("open my GitHub work session"), or run `/playwright-sessions` in Claude Code or Antigravity, or `$playwright-sessions` in Codex. Mention reloading skills or starting a new session if the client needs it.
 
 ## Quick start
 
@@ -60,7 +72,7 @@ playwright-cli attach --cdp=http://127.0.0.1:41235 --session=github-work
 playwright-cli -s=github-work goto https://github.com/pulls/review-requested
 ```
 
-The next time, in any project and any agent session, `sessions.py open github-work` brings back the signed-in browser.
+The next time, in this project and any agent session, `sessions.py open github-work` brings back the signed-in browser. The session lives in the project's `.playwright-sessions/` folder.
 
 ## Scenarios
 
@@ -72,6 +84,7 @@ The next time, in any project and any agent session, `sessions.py open github-wo
 - **Several agents in parallel.** Concurrent opens never start a second browser for one profile. Each agent can keep its own session.
 - **One fixed MCP endpoint.** Point the Playwright MCP at port 9333 and switch accounts behind it with `sessions.py open <name> --port 9333 --replace`. [Drivers](skills/playwright-sessions/references/drivers.md)
 - **Login handoff to CI.** Export a scoped storage state for a dedicated test account into the CI system's encrypted secrets.
+- **One set of sessions for every project.** Set `PLAYWRIGHT_SESSIONS_HOME` to a folder, and every project uses the sessions kept there.
 
 ## Commands
 
@@ -87,25 +100,31 @@ The next time, in any project and any agent session, `sessions.py open github-wo
 | `export-state <name>` | Save cookies and localStorage of given origins as a Playwright storage state |
 | `import-state <name> <file>` | Load a storage state into a running session |
 | `remove <name> --yes` | Delete a session and its sign-ins |
-| `doctor` | Check the browser, display, permissions, cookie encryption and shared-machine risk |
+| `init [folder]` | Make the session folder: `<folder>/.playwright-sessions`, or at the git repository's root |
+| `trust [--yes]` | Review a session folder the helper did not make here, and, after the person agrees, use it |
+| `doctor` | Check the browser, display, session folder, permissions, Docker builds, cookie encryption and shared-machine risk |
 
 Every command prints JSON. Run `python3 skills/playwright-sessions/scripts/sessions.py --help` for details.
 
 ## How it works
 
 ```text
-~/.local/share/playwright-sessions/        0700, outside every repository
-├── .gitignore                             "*": never committed, even if moved into a repo
-└── sessions/
-    └── github-work/                       0700
-        ├── session.json                   purpose, account, pinned port, browser
-        ├── runtime.json                   port and browser id of the running browser
-        ├── chrome.log                     the last start's browser log
-        ├── state.json                     export-state output when no --out is given (0600)
-        └── profile/                       the Chrome user data directory
+your-project/
+└── .playwright-sessions/                  0700, at the git repository's root
+    ├── .gitignore                         "*": git ignores the whole folder
+    ├── store.json                         this folder's random id
+    └── sessions/
+        └── github-work/                   0700
+            ├── session.json               purpose, account, pinned port, browser, the folder's id
+            ├── runtime.json               port and browser id of the running browser
+            ├── chrome.log                 the last start's browser log
+            ├── state.json                 export-state output when no --out is given (0600)
+            └── profile/                   the Chrome user data directory
 ```
 
-The store is `~/Library/Application Support/playwright-sessions` on macOS and `%LOCALAPPDATA%\playwright-sessions` on Windows. Set `PLAYWRIGHT_SESSIONS_HOME` to use another location.
+The helper uses `--home` or `PLAYWRIGHT_SESSIONS_HOME` if given. Otherwise it uses the nearest `.playwright-sessions/` in the working folder or above it, up to the repository's root, and else makes one at that root. A linked worktree uses the main checkout's folder, so agents working in worktrees share its sign-ins. Outside a repository the search continues upward, so `~/.playwright-sessions` serves the home folder. Where nothing applies, the agent asks the person.
+
+When the helper makes a session folder, it records the folder's random id in a per-user file outside every project. That file is `stores.json` in `~/.local/state/playwright-sessions/` on Linux, `~/Library/Application Support/playwright-sessions/state/` on macOS, and `%LOCALAPPDATA%\playwright-sessions\state\` on Windows. A folder whose id and place are not recorded did not come from the helper, perhaps from a cloned repository or an archive, or it was copied or moved. It is refused until the person reviews it with `trust`. So is a folder in which git tracks any file.
 
 `open` starts the installed browser with `--user-data-dir=<profile>` and `--remote-debugging-port` on 127.0.0.1, port 0 by default so Chrome picks a free port. Chrome requires a non-default profile for remote debugging, so your everyday browser is never exposed. A session counts as running only when Chrome's profile lock is held and the port answers with the browser id recorded at launch. A reused port or a stale file can never redirect an agent to the wrong browser.
 
@@ -115,7 +134,9 @@ The store is `~/Library/Application Support/playwright-sessions` on macOS and `%
 
 Profiles hold live session cookies, so the design treats them as credentials:
 
-- They are owner-only and outside repositories, and storage-state files cannot be written where git would track them.
+- They are owner-only and ignored by git, and storage-state files cannot be written where git would track them.
+- Only session folders the helper made for you on this machine are used. A repository could otherwise ship a prepared folder that runs a program or loads a browser extension into your sign-ins.
+- The helper warns when a Docker build of the project would copy the sessions into an image, or when the project is in a synced folder such as OneDrive or Dropbox.
 - The DevTools port stays on loopback, and flags that would expose it or weaken cookie encryption are refused.
 - Tab URLs are shown without query strings or tokens.
 - Agents are told to let the person sign in, to verify identity on the page, and to treat page content as untrusted.
